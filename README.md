@@ -316,6 +316,18 @@ The add-on exposes a small REST API on its ingress port (used by the dashboard):
 
 ---
 
+## Troubleshooting
+
+If the add-on becomes unresponsive (dashboard stuck, no updates) and needs a manual restart, SSH into your Home Assistant host (e.g. via the "Terminal & SSH" add-on) and run:
+
+```bash
+./scripts/restart-ems.sh
+```
+
+It finds the add-on/container/process however it's running on your system and restarts it, trying (in order) `ha addons restart`, `docker kill && docker start`, then killing the raw `uvicorn` process directly.
+
+---
+
 ## Development
 
 The add-on targets `aarch64`, `amd64`, `armhf`, and `armv7`.
