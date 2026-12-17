@@ -23,7 +23,7 @@ A Home Assistant add-on that optimizes solar self-consumption, battery cycling, 
 ## Installation
 
 1. In Home Assistant, go to **Settings → Add-ons → Add-on Store** and click the three-dot menu → **Repositories**
-2. Add `https://github.com/glienart/ha_ems`
+2. Add `https://github.com/Billy-hergo/ha_ems`
 3. Find **Home Energy Management System** in the store and click **Install**
 4. Go to the add-on's **Configuration** tab and set your EPEX token and zone (see [EPEX Setup](#epex-setup))
 5. Start the add-on and open the **EMS** panel in the sidebar
