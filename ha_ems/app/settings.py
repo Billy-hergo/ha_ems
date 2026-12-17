@@ -41,6 +41,14 @@ class EmsSettings:
     battery_max_discharge_w: int = 3000
     battery_min_soc: int = 10
     battery_max_soc: int = 95
+    # Optional HA entities (sensor / number / input_number) that override the
+    # four values above, e.g. the inverter's own limits. W, kW or A accepted
+    # for power (A is converted with battery_nominal_voltage), % for SOC.
+    battery_max_charge_entity: str = ""
+    battery_max_discharge_entity: str = ""
+    battery_min_soc_entity: str = ""
+    battery_max_soc_entity: str = ""
+    battery_nominal_voltage: float = 51.2
     evs: list = field(default_factory=list)
     tariff_sensor: str = ""
     tariff_a_consumption: float = 1.0
