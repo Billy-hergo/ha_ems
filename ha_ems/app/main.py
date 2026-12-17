@@ -2113,6 +2113,115 @@ async function loadForecast() {
   try { _forecastData = await fetch(BASE+'/api/forecast').then(r=>r.json()); renderForecast(_forecastData); }
   catch(e) { console.error('Forecast:', e); }
 }
+// The solar and consumption forecasts are hourly while the plan runs on 15-min
+// slots, so plotted as-is every hour is a flat step. For display, each hour's
+// value is anchored at the middle of the hour and interpolated linearly at the
+// middle of every slot: a smooth profile with the same hourly shape.
+function _hourKey(d) {
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours());
+}
+function _smoothHourly(sched, field) {
+  const byHour = {};
+  for (const s of sched) {
+    const k = s.hour.slice(0, 13);                       // "YYYY-MM-DDTHH" (naive local)
+    if (!(k in byHour)) byHour[k] = (s[field] || 0) / 1000;
+  }
+  return sched.map(s => {
+    const own = (s[field] || 0) / 1000;
+    const mid = new Date(s.hour).getTime() + (s.minutes || 15) * 30000;   // slot middle
+    const a   = new Date(mid - 30 * 60000);              // hour anchors sit on :30
+    const h0  = new Date(a); h0.setMinutes(0, 0, 0);
+    const f   = (a - h0) / 3600000;
+    const v0  = byHour[_hourKey(h0)];
+    const v1  = byHour[_hourKey(new Date(h0.getTime() + 3600000))];
+    const lo  = v0 != null ? v0 : own, hi = v1 != null ? v1 : own;
+    return +(lo + (hi - lo) * f).toFixed(3);
+  });
+}
+function _isDarkSurface() {
+  const m = (getComputedStyle(document.body).backgroundColor || '').match(/[0-9.]+/g);
+  if (!m || m.length < 3 || (m.length > 3 && +m[3] === 0))
+    return !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
+  return 0.299 * m[0] + 0.587 * m[1] + 0.114 * m[2] < 128;
+}
+// Vertical hairline at the hovered slot, so the tooltip reads from anywhere.
+const _fcCrosshair = {
+  id: 'fcCrosshair',
+  afterDatasetsDraw(chart) {
+    const act = chart.tooltip && chart.tooltip.getActiveElements();
+    if (!act || !act.length) return;
+    const x = act[0].element.x, ar = chart.chartArea, ctx = chart.ctx;
+    ctx.save();
+    ctx.beginPath(); ctx.moveTo(x, ar.top); ctx.lineTo(x, ar.bottom);
+    ctx.lineWidth = 1; ctx.strokeStyle = Chart.defaults.color; ctx.globalAlpha = 0.45;
+    ctx.stroke(); ctx.restore();
+  }
+};
+function drawForecastChart(canvas, sched) {
+  const labels = sched.map(s => s.hour_label);
+  const solar  = _smoothHourly(sched, 'solar_w');
+  const conso  = _smoothHourly(sched, 'consumption_w');
+  const surface = getComputedStyle(document.documentElement).getPropertyValue('--card').trim() || '#ffffff';
+  const cSolar = '#ef6c00';                                   // validated on light + dark surfaces
+  const cConso = _isDarkSurface() ? '#9575ff' : '#7c4dff';    // same hue as the comparison chart
+  const solarFill = c => {
+    const ar = c.chart.chartArea;
+    if (!ar) return 'rgba(239,108,0,0.15)';
+    const g = c.chart.ctx.createLinearGradient(0, ar.top, 0, ar.bottom);
+    g.addColorStop(0, 'rgba(239,108,0,0.32)');
+    g.addColorStop(1, 'rgba(239,108,0,0.03)');
+    return g;
+  };
+  const line = {
+    pointRadius: 0, pointHoverRadius: 4, pointHoverBorderWidth: 2, pointHoverBorderColor: surface,
+    borderWidth: 2, cubicInterpolationMode: 'monotone', borderJoinStyle: 'round', borderCapStyle: 'round',
+  };
+  const noUnit = s => s.replace(' (kW)', '');
+  if (_forecastChartInst) _forecastChartInst.destroy();
+  _forecastChartInst = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: { labels, datasets: [
+      { ...line, label: t('fc_solar'), data: solar, borderColor: cSolar, backgroundColor: solarFill,
+        pointHoverBackgroundColor: cSolar, fill: 'origin', order: 2,
+        // no orange line along the baseline all night long
+        segment: { borderColor: c => (c.p0.parsed.y === 0 && c.p1.parsed.y === 0) ? 'transparent' : undefined } },
+      { ...line, label: t('fc_conso'), data: conso, borderColor: cConso, backgroundColor: cConso,
+        pointHoverBackgroundColor: cConso, fill: false, order: 1 },
+    ]},
+    plugins: [_fcCrosshair],
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: { duration: 400 },
+      interaction: { mode: 'index', intersect: false },
+      layout: { padding: { top: 4, right: 6 } },
+      plugins: {
+        legend: { align: 'end', labels: { font: { size: 10 }, usePointStyle: true, pointStyle: 'circle',
+          boxWidth: 7, boxHeight: 7, padding: 14, sort: (a, b) => a.datasetIndex - b.datasetIndex,
+          generateLabels: ch => Chart.defaults.plugins.legend.labels.generateLabels(ch)
+            .map(l => ({ ...l, text: noUnit(l.text), fillStyle: l.strokeStyle, lineWidth: 0 })) } },
+        tooltip: { usePointStyle: true, boxPadding: 4, padding: 8,
+          itemSort: (a, b) => a.datasetIndex - b.datasetIndex,
+          callbacks: {
+            label: c => ' ' + noUnit(c.dataset.label) + ': ' + c.parsed.y.toFixed(2) + ' kW',
+            labelColor: c => ({ borderColor: c.dataset.borderColor, backgroundColor: c.dataset.borderColor }),
+          } },
+      },
+      scales: {
+        x: { grid: { display: false }, border: { display: false },
+             ticks: { autoSkip: false, maxRotation: 0, font: { size: 9 },
+                      // full hours only, every 2 h (3 h on narrow screens)
+                      callback(v, i) {
+                        const l = labels[i] || '';
+                        const step = this.chart.width > 640 ? 2 : 3;
+                        return l.endsWith(':00') && (+l.slice(0, 2)) % step === 0 ? l : '';
+                      } } },
+        y: { beginAtZero: true, border: { display: false },
+             ticks: { font: { size: 9 }, maxTicksLimit: 7, padding: 6, callback: v => +v.toFixed(2) + ' kW' } },
+      },
+    },
+  });
+}
+
 function renderForecast(d) {
   const body = document.getElementById('plan-body');
   if (!body) return;
@@ -2150,26 +2259,7 @@ function renderForecast(d) {
   }
   // Solar/consumption forecast chart
   const fcCtx = document.getElementById('forecastChart');
-  if (fcCtx && typeof Chart !== 'undefined') {
-    const flabels = sched.map(s=>s.hour_label);
-    const fsolar  = sched.map(s=>+((s.solar_w||0)/1000).toFixed(3));
-    const fconso  = sched.map(s=>+((s.consumption_w||0)/1000).toFixed(3));
-    if (_forecastChartInst) _forecastChartInst.destroy();
-    _forecastChartInst = new Chart(fcCtx.getContext('2d'), {
-      type:'line',
-      data:{labels:flabels,datasets:[
-        {label:t('fc_solar'), data:fsolar, borderColor:'rgb(255,152,0)', backgroundColor:'rgba(255,152,0,0.15)', fill:true,  tension:0.4, pointRadius:0, borderWidth:1.5},
-        {label:t('fc_conso'), data:fconso, borderColor:'rgb(120,120,120)', backgroundColor:'rgba(120,120,120,0.08)', fill:false, tension:0.4, pointRadius:0, borderWidth:1.5, borderDash:[5,3]},
-      ]},
-      options:{
-        responsive:true, maintainAspectRatio:false, animation:{duration:400},
-        plugins:{ legend:{labels:{font:{size:10},boxWidth:10,usePointStyle:true}},
-                  tooltip:{mode:'index',intersect:false,callbacks:{label:c=>` ${c.dataset.label}: ${c.parsed.y.toFixed(2)} kW`}} },
-        scales:{ x:{ticks:{maxTicksLimit:12,font:{size:9}},grid:{display:false}},
-                 y:{beginAtZero:true,ticks:{font:{size:9},callback:v=>v+' kW'}} }
-      }
-    });
-  }
+  if (fcCtx && typeof Chart !== 'undefined') drawForecastChart(fcCtx, sched);
   const fcCalib = document.getElementById('fc-calib');
   if (fcCalib) {
     const c = d.solar_calibration;

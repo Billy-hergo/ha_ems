@@ -1,5 +1,17 @@
 # Changelog
 
+## Non publié
+
+### Changed
+- **Graphique « Prévision 24 h » plus lisible** : les prévisions solaire et
+  conso étant horaires, chaque heure apparaissait comme une marche (avec des
+  vagues dues au lissage). Les valeurs sont maintenant interpolées entre les
+  milieux d'heure pour un profil continu, tracé sans dépassement. Nouvelles
+  couleurs (orange solaire, violet conso comme dans « Réel vs prévisionnel »),
+  dégradé sous la courbe solaire, plus de ligne orange au zéro la nuit, ligne
+  verticale au survol, heures pleines sur l'axe et unité non répétée dans
+  l'infobulle. Affichage uniquement : le plan batterie est inchangé.
+
 ## 0.7.1
 
 ### Added
