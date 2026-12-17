@@ -280,8 +280,14 @@ async def schedule_loop():
     except Exception as exc:
         _LOGGER.error("Consumption backfill error: %s", exc)
     await asyncio.sleep(15)  # brief startup delay for EPEX data
+    tuned_on = None
     while True:
         try:
+            # Once a day (and at start-up), re-tune the consumption forecast on
+            # this house's own history: it keeps improving as data accumulates.
+            if tuned_on != datetime.now().date():
+                await asyncio.to_thread(_consumption_history.tune)
+                tuned_on = datetime.now().date()
             await rebuild_schedule()
             _consumption_history.save()  # persist rolling history each cycle
             _solar_calib.save()          # persist learned solar correction factors
@@ -586,6 +592,7 @@ async def api_forecast():
         "has_solar_forecast": bool(_solar_forecast),
         "has_history": _consumption_history.has_enough_data,
         "history_days": _consumption_history.days_recorded,
+        "consumption_accuracy": _consumption_history.accuracy,
         "solar_calibration": {
             "mean_factor": _solar_calib.mean_factor,
             "hours_learned": _solar_calib.hours_learned,
@@ -1391,7 +1398,7 @@ const I18N = {
         fc_solar:'Forecast solar (kW)', fc_conso:'Forecast consumption (kW)',
         act_charge:'Charge', act_discharge:'Discharge', act_idle:'Idle', act_standby:'Hold',
         updated:'updated', solar_fc_on:'solar forecast', solar_fc_off:'no solar forecast',
-        hist_ok:'consumption history OK', hist_default:'default consumption', days:'days',
+        hist_ok:'consumption history OK', hist_default:'default consumption', days:'days', fc_error:'consumption forecast error',
         calib_learn:'solar calibration learning…', calib_home:'home calibration', calib_cells:'cells learned', calib_today:'today',
         cs_grid:'Grid', cs_house:'House', cs_solar:'Solar', cs_battery:'Battery', cs_consumed:'consumed', cs_produced:'produced',
         cs_revenue:'Revenue', cs_cost:'Expenses', cs_net:'Total', cs_exported_rev:'exported', cs_imported_cost:'imported', cs_net_sub:'net cost', cs_net_credit:'net credit', now:'Now',
@@ -1408,7 +1415,7 @@ const I18N = {
         fc_solar:'Solaire prévu (kW)', fc_conso:'Conso prévue (kW)',
         act_charge:'Charge', act_discharge:'Décharge', act_idle:'Repos', act_standby:'Réserve',
         updated:'màj', solar_fc_on:'prévision solaire', solar_fc_off:'sans prévision solaire',
-        hist_ok:'historique conso OK', hist_default:'conso par défaut', days:'jours',
+        hist_ok:'historique conso OK', hist_default:'conso par défaut', days:'jours', fc_error:'erreur prévision conso',
         calib_learn:'calibration solaire en apprentissage…', calib_home:'calibration maison', calib_cells:'cellules apprises', calib_today:'aujourd\\'hui',
         cs_grid:'Réseau', cs_house:'Maison', cs_solar:'Solaire', cs_battery:'Batterie', cs_consumed:'consommé', cs_produced:'produit',
         cs_revenue:'Revenu', cs_cost:'Dépenses', cs_net:'Total', cs_exported_rev:'exporté', cs_imported_cost:'importé', cs_net_sub:'coût net', cs_net_credit:'crédit net', now:'Auj.',
@@ -1973,6 +1980,8 @@ function renderForecast(d) {
     if (d.built_at) bits.push(t('updated')+' '+new Date(d.built_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}));
     bits.push(d.has_solar_forecast ? '☀ '+t('solar_fc_on') : t('solar_fc_off'));
     bits.push(d.has_history ? t('hist_ok') + (d.history_days ? ' (' + d.history_days + ' ' + t('days') + ')' : '') : t('hist_default'));
+    const acc = d.consumption_accuracy;
+    if (acc && acc.error_pct != null) bits.push(t('fc_error') + ' ' + acc.error_pct.toFixed(0) + ' %');
     if (d.summary && d.summary.priced_slots) bits.push('💶 ' + d.summary.planned_cost_eur.toFixed(2) + ' € (' + (d.summary.savings_eur >= 0 ? '−' : '+') + Math.abs(d.summary.savings_eur).toFixed(2) + ' € vs no battery)');
     status.textContent = '· ' + bits.join(' · ');
   }

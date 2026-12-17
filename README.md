@@ -259,7 +259,12 @@ The home-load forecast comes from your own history. At start-up (and whenever th
 - **habits** — same weekday first, then the same kind of day (workday / Saturday / Sunday or **public holiday**, for BE, FR, NL and DE);
 - **season** — from one year back, days at the same time of year (heating, heat pump, lighting).
 
-The forecast is the weighted **median** of those votes, so one unusual day does not skew it. A flat 500 W is used only when no history exists at all.
+The forecast is the weighted **median** of those votes, so one unusual day does not skew it.
+
+The forecast keeps getting better on its own:
+
+- **Nightly self-tuning** — every night it forecasts each of the last 28 days using only the data recorded before that day, compares with what really happened, and keeps the weighting of recency / habits / season that predicts *your* house best. The resulting error is shown under the plan and in `/api/forecast` (`consumption_accuracy`).
+- **Intra-day correction** — if the last 3 hours ran above or below forecast (guests, home office, away), the next hours follow, fading out over ~4 hours. A flat 500 W is used only when no history exists at all.
 
 For every slot the optimizer knows the forecast home load, the (house-calibrated) solar forecast and the effective buy/sell prices (`a × EPEX + b`). **Dynamic programming** over the stored energy finds the battery trajectory with the lowest total grid cost, where:
 

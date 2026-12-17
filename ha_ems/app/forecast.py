@@ -17,6 +17,7 @@ import logging
 import math
 import os
 from collections import defaultdict
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,6 +25,43 @@ FORECAST_SOLAR_BASE = "https://api.forecast.solar/estimate"
 CONSUMPTION_PATH = "/data/consumption_history.json"
 DEFAULT_CONSUMPTION_W = 500.0   # used only when there is no history at all
 HISTORY_DAYS = 400              # > 1 year, so last year's season is known
+SEASON_MIN_AGE = 180     # only days at least this old vote through the season term
+
+# Intra-day correction
+INTRADAY_HOURS = 3       # compare the last N finished hours of today
+INTRADAY_FADE_H = 4.0    # the correction fades out over the next hours
+INTRADAY_MIN_W = 150.0   # ignore when the compared forecast is tiny
+INTRADAY_MIN_RATIO = 0.5
+INTRADAY_MAX_RATIO = 2.0
+
+# Self-tuning
+BACKTEST_DAYS = 28
+TUNE_MIN_GAIN = 1.0      # % relative error reduction needed to change a setting
+
+
+@dataclass(frozen=True)
+class ForecastParams:
+    """How much each similarity criterion counts (tuned per house)."""
+    recency_days: float = 21.0      # e-folding time of the recency weight
+    same_kind: float = 0.15         # weight of another day of the same kind
+    other_kind: float = 0.05        # weight of a different kind of day
+    season_weight: float = 0.7      # last year's same season vs. yesterday
+    season_width_days: float = 20.0 # how close in the year it must be
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ForecastParams":
+        known = {k: float(v) for k, v in d.items() if k in cls.__dataclass_fields__}
+        return cls(**known)
+
+
+TUNE_GRID = {
+    "recency_days": [7.0, 14.0, 21.0, 42.0, 90.0],
+    "same_kind": [0.05, 0.15, 0.4, 0.8],
+    "other_kind": [0.01, 0.05, 0.2],
+    "season_weight": [0.2, 0.7, 2.0],
+    "season_width_days": [10.0, 20.0, 40.0],
+}
+
 SOLAR_CALIB_PATH = "/data/solar_calibration.json"
 CALIB_ALPHA = 0.15        # EMA learning rate (slow, robust to noisy days)
 CALIB_MIN_FC_W = 100      # ignore hours where the forecast is essentially night
@@ -132,6 +170,8 @@ class ConsumptionHistory:
         self._max_days = max_days
         self._path = path
         self.country = country            # for public holidays
+        self.params = ForecastParams()    # tuned nightly on this house's data
+        self.accuracy: dict = {}          # last backtest: error %, days, date
         # hour_of_week (0..167) -> list[(epoch_float, watts)]
         self._data: dict[int, list] = defaultdict(list)
         self._load()
@@ -144,6 +184,10 @@ class ConsumptionHistory:
         try:
             with open(self._path) as f:
                 raw = json.load(f)
+            model = raw.pop("_model", None)
+            if isinstance(model, dict):
+                self.params = ForecastParams.from_dict(model.get("params") or {})
+                self.accuracy = model.get("accuracy") or {}
             for k, entries in raw.items():
                 # JSON keys are strings; convert back to int hour-of-week
                 self._data[int(k)] = [(float(e), float(w)) for e, w in entries]
@@ -179,6 +223,7 @@ class ConsumptionHistory:
         self.compact()
         try:
             data = {str(k): v for k, v in self._data.items() if v}
+            data["_model"] = {"params": asdict(self.params), "accuracy": self.accuracy}
             with open(self._path, "w") as f:
                 json.dump(data, f)
         except Exception as exc:
@@ -227,6 +272,21 @@ class ConsumptionHistory:
             days[datetime.fromtimestamp(epoch).date()].append(w)
         return [(d, sum(ws) / len(ws)) for d, ws in sorted(days.items())]
 
+    def _obs_by_hour(self) -> dict:
+        """hour of day -> [(date, mean W)] over the whole history."""
+        by_hour: dict = defaultdict(list)
+        for key in range(168):
+            for d, m in self._daily_means(key):
+                by_hour[key % 24].append((d, m))
+        return by_hour
+
+    def _estimate(self, obs: list, target: date, params: "ForecastParams",
+                  before: date | None = None) -> float | None:
+        """Weighted median of the observations (optionally only before a date)."""
+        pairs = [(m, _similarity(d, target, self.country, params))
+                 for d, m in obs if before is None or d < before]
+        return _weighted_median(pairs) if pairs else None
+
     def forecast_next_24h(self, now: datetime) -> dict:
         """
         Return {hour_key: watts} for the next 24 hours.
@@ -237,30 +297,115 @@ class ConsumptionHistory:
         the same kind of day (workday / Saturday / Sunday-or-holiday) and, from
         one year back, the same time of year (season). The forecast is the
         weighted **median** of those votes, so one unusual day never dominates.
+        How much each criterion counts is tuned nightly on this house's own
+        history (`tune`).
+
+        Intra-day correction: when the last hours of today ran above or below
+        their forecast (guests, home office, away), the next hours are scaled
+        by that ratio, fading out over a few hours.
 
         Hours never observed use the median of all observed hours;
         DEFAULT_CONSUMPTION_W is used only when there is no history at all.
         """
-        by_hour: dict = defaultdict(list)   # hour of day -> [(date, mean W)]
-        all_means: list = []
-        for key in range(168):
-            for d, m in self._daily_means(key):
-                by_hour[key % 24].append((d, m))
-                all_means.append(m)
+        by_hour = self._obs_by_hour()
+        all_means = [m for obs in by_hour.values() for _, m in obs]
         overall = _median(all_means) if all_means else DEFAULT_CONSUMPTION_W
+        ratio = self._today_ratio(now, by_hour)
 
         result = {}
         for h in range(24):
             future = now + timedelta(hours=h)
-            obs = by_hour.get(future.hour)
-            if not obs:
+            est = self._estimate(by_hour.get(future.hour, []), future.date(), self.params)
+            if est is None:
                 est = overall
-            else:
-                target = future.date()
-                est = _weighted_median(
-                    [(m, _similarity(d, target, self.country)) for d, m in obs])
+            if ratio is not None:
+                est *= 1.0 + (ratio - 1.0) * math.exp(-h / INTRADAY_FADE_H)
             result[future.strftime("%Y-%m-%dT%H:00")] = round(est, 1)
         return result
+
+    def _today_ratio(self, now: datetime, by_hour: dict) -> float | None:
+        """Actual / forecast over the last finished hours of today."""
+        today = now.date()
+        actual = forecast = 0.0
+        for back in range(1, INTRADAY_HOURS + 1):
+            t = now - timedelta(hours=back)
+            if t.date() != today:
+                break
+            obs = by_hour.get(t.hour, [])
+            act = [m for d, m in obs if d == today]
+            est = self._estimate(obs, today, self.params, before=today)
+            if act and est:
+                actual += act[0]
+                forecast += est
+        if forecast < INTRADAY_MIN_W:
+            return None
+        return min(INTRADAY_MAX_RATIO, max(INTRADAY_MIN_RATIO, actual / forecast))
+
+    # ── Self-evaluation & tuning ──────────────────────────────────────────────
+
+    def backtest(self, params: "ForecastParams", now: datetime | None = None,
+                 days: int = BACKTEST_DAYS, by_hour: dict | None = None) -> float | None:
+        """Day-ahead forecast error over the last `days` full days.
+
+        Each past day is forecast using only the data recorded before it, then
+        compared with what really happened. Returns the weighted absolute
+        percentage error (Σ|forecast − actual| / Σ actual, in %), or None when
+        there is not enough history.
+        """
+        by_hour = by_hour if by_hour is not None else self._obs_by_hour()
+        today = (now or datetime.now()).date()
+        start = today - timedelta(days=days)
+        err = tot = 0.0
+        n = 0
+        for hour, obs in by_hour.items():
+            for d, actual in obs:
+                if not (start <= d < today):
+                    continue
+                est = self._estimate(obs, d, params, before=d)
+                if est is None:
+                    continue
+                err += abs(est - actual)
+                tot += actual
+                n += 1
+        if n < 24 * 7 or tot <= 0:       # at least a week of hours to judge
+            return None
+        return 100.0 * err / tot
+
+    def tune(self, now: datetime | None = None) -> dict:
+        """Pick the forecast settings that best predict *this* house.
+
+        Coordinate descent over a few candidate values per setting, judged by
+        `backtest` on the last 4 weeks. A new setting is kept only when it
+        lowers the error by at least TUNE_MIN_GAIN %, so the model does not
+        jump around on noise. Records the resulting accuracy.
+        """
+        now = now or datetime.now()
+        by_hour = self._obs_by_hour()
+        best = self.params
+        best_err = self.backtest(best, now, by_hour=by_hour)
+        if best_err is None:
+            return self.accuracy
+        baseline = best_err
+        for name, values in TUNE_GRID.items():
+            for v in values:
+                cand = replace(best, **{name: v})
+                if cand == best:
+                    continue
+                e = self.backtest(cand, now, by_hour=by_hour)
+                if e is not None and e < best_err * (1 - TUNE_MIN_GAIN / 100.0):
+                    best, best_err = cand, e
+        self.params = best
+        days_scored = len({d for obs in by_hour.values() for d, _ in obs
+                           if now.date() - timedelta(days=BACKTEST_DAYS) <= d < now.date()})
+        self.accuracy = {
+            "error_pct": round(best_err, 1),
+            "error_before_pct": round(baseline, 1),
+            "days": days_scored,
+            "tuned_at": now.isoformat(timespec="minutes"),
+        }
+        _LOGGER.info("Consumption forecast tuned: error %.1f%% (was %.1f%%) params=%s",
+                     best_err, baseline, asdict(best))
+        return self.accuracy
 
     @property
     def days_recorded(self) -> int:
@@ -276,37 +421,40 @@ class ConsumptionHistory:
 
 # ── Similarity between a past day and the day being forecast ────────────────
 
-RECENCY_DAYS = 21        # e-folding time of the recency weight
-SEASON_WIDTH_DAYS = 20   # how close in the year a past-year day must be
-SEASON_WEIGHT = 0.7      # last year's same season vs. a day from yesterday
-SEASON_MIN_AGE = 180     # only older days vote through the season term
-_TYPE_WEIGHT = {"same_weekday": 1.0, "same_kind": 0.15, "other": 0.05}
+_KIND_CACHE: dict = {}
 
 
 def day_kind(d: date, country: str = "BE") -> str:
     """'workday', 'saturday' or 'sunday' (Sundays and public holidays)."""
-    if d.weekday() == 6 or d in public_holidays(d.year, country):
-        return "sunday"
-    if d.weekday() == 5:
-        return "saturday"
-    return "workday"
+    key = (d, country)
+    k = _KIND_CACHE.get(key)
+    if k is None:
+        if d.weekday() == 6 or d in public_holidays(d.year, country):
+            k = "sunday"
+        elif d.weekday() == 5:
+            k = "saturday"
+        else:
+            k = "workday"
+        _KIND_CACHE[key] = k
+    return k
 
 
-def _similarity(past: date, target: date, country: str = "BE") -> float:
+def _similarity(past: date, target: date, country: str = "BE",
+                p: ForecastParams = ForecastParams()) -> float:
     age = abs((target - past).days)
-    w_time = math.exp(-age / RECENCY_DAYS)
+    w_time = math.exp(-age / p.recency_days)
     if age >= SEASON_MIN_AGE:
         doy = abs(past.timetuple().tm_yday - target.timetuple().tm_yday)
         doy = min(doy, 365 - doy)
-        w_time += SEASON_WEIGHT * math.exp(-(doy / SEASON_WIDTH_DAYS) ** 2)
+        w_time += p.season_weight * math.exp(-(doy / p.season_width_days) ** 2)
     w_time = max(w_time, 1e-4)   # an old day still counts if it is all we have
     k_past, k_target = day_kind(past, country), day_kind(target, country)
     if k_past == k_target and (k_past == "sunday" or past.weekday() == target.weekday()):
-        w_type = _TYPE_WEIGHT["same_weekday"]
+        w_type = 1.0
     elif k_past == k_target:
-        w_type = _TYPE_WEIGHT["same_kind"]
+        w_type = p.same_kind
     else:
-        w_type = _TYPE_WEIGHT["other"]
+        w_type = p.other_kind
     return w_time * w_type
 
 

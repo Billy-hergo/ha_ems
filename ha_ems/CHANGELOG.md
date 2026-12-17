@@ -37,6 +37,14 @@
     férié** — BE, FR, NL, DE) et, à partir d'un an, **même période de l'année**
     (saison : chauffage, pompe à chaleur, éclairage) ;
   - **médiane pondérée** : une journée inhabituelle ne fausse pas la prévision ;
+  - **le modèle s'améliore tout seul** : chaque nuit, il se teste sur les 4
+    dernières semaines (prévision de chaque jour avec les seules données
+    d'avant, comparée à la réalité) et ajuste l'importance de la récence, des
+    habitudes et de la saison pour **votre** maison. L'erreur obtenue est
+    affichée sous le plan (« erreur prévision conso ») ;
+  - **correction en cours de journée** : si les 3 dernières heures ont été
+    au-dessus ou en dessous de la prévision (invités, télétravail, absence),
+    les heures suivantes suivent, puis l'effet s'estompe ;
   - historique conservé **13 mois**, compacté en une moyenne par heure ;
   - le forfait 500 W ne sert plus que s'il n'existe **aucun** historique.
 

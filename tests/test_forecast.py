@@ -151,3 +151,56 @@ def test_last_year_same_season_beats_older_recent_data(tmp_path):
         h.record(datetime(2026, 9, 1, 7, 0) + timedelta(days=d), 400)
     target = datetime(2026, 12, 10, 7, 0)                # gap since October
     assert h.forecast_next_24h(target)["2026-12-10T07:00"] == 1500.0
+
+
+# ── Self-improvement: backtest, tuning, intra-day correction ────────────────
+
+from forecast import ForecastParams
+
+
+def _fill(h, start, days, fn):
+    for d in range(days):
+        for hr in range(24):
+            t = start + timedelta(days=d, hours=hr)
+            h._data[t.weekday() * 24 + t.hour].append((t.timestamp() + 1800, fn(t)))
+
+
+def test_backtest_needs_a_week_of_data(tmp_path):
+    h = ConsumptionHistory(path=str(tmp_path / "c.json"))
+    _fill(h, datetime(2026, 6, 1), 3, lambda t: 300)
+    assert h.backtest(ForecastParams(), now=datetime(2026, 6, 4)) is None
+
+
+def test_tune_adapts_to_a_change_of_habits(tmp_path):
+    # A new appliance doubles consumption 20 days ago: a shorter memory
+    # follows the change faster than the default 3 weeks.
+    h = ConsumptionHistory(path=str(tmp_path / "c.json"))
+    start = datetime(2026, 3, 2)
+    _fill(h, start, 70, lambda t: 300 if (t - start).days < 50 else 600)
+    now = start + timedelta(days=70)
+    acc = h.tune(now)
+    assert acc["error_pct"] < acc["error_before_pct"]
+    assert h.params.recency_days < 21
+
+
+def test_tuned_model_survives_reload(tmp_path):
+    path = str(tmp_path / "c.json")
+    h = ConsumptionHistory(path=path)
+    h.params = ForecastParams(recency_days=7.0)
+    h.accuracy = {"error_pct": 12.0}
+    h.record(datetime(2026, 6, 1, 10), 300)
+    h.save()
+    r = ConsumptionHistory(path=path)
+    assert r.params.recency_days == 7.0 and r.accuracy["error_pct"] == 12.0
+
+
+def test_intraday_correction_follows_today(tmp_path):
+    h = ConsumptionHistory(path=str(tmp_path / "c.json"))
+    start = datetime(2026, 6, 1)
+    _fill(h, start, 14, lambda t: 400)
+    today = start + timedelta(days=14)
+    for hr in range(9, 12):                      # guests: double consumption
+        h.record(today.replace(hour=hr, minute=30), 800)
+    fc = h.forecast_next_24h(today.replace(hour=12))
+    assert fc["2026-06-15T12:00"] > 700          # follows today's level now
+    assert fc["2026-06-16T08:00"] < 450          # back to normal tomorrow
