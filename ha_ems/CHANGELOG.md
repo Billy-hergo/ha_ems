@@ -26,6 +26,19 @@
   stocké, et une charge *solaire* prévue ne force jamais une charge réseau si un
   nuage passe.
 
+- **Prévision de consommation fiable dès le premier jour** :
+  - au démarrage (et quand on change le capteur de consommation maison),
+    l'add-on **importe l'historique du recorder Home Assistant** (≈ 10 jours par
+    défaut) au lieu de repartir de zéro ;
+  - chaque heure combine « même heure, même jour de la semaine » et « même
+    heure, tous les jours » (le jour de la semaine pèse plus à mesure que les
+    semaines s'accumulent) ; avant, une heure jamais vue tombait à 500 W ;
+  - **médiane** des moyennes journalières : une journée inhabituelle ne fausse
+    plus la prévision ;
+  - historique conservé **4 semaines** (au lieu de 7 jours), compacté en une
+    moyenne par heure (fichier ~10× plus petit) ;
+  - le forfait 500 W ne sert plus que s'il n'existe **aucun** historique.
+
 ### Added
 - Réglages **Rendement aller-retour** (85 %), **Coût d'usure batterie**
   (0,02 €/kWh déchargé) et **Export batterie vers le réseau** (désactivé par

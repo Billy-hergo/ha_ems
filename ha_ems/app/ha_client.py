@@ -105,3 +105,32 @@ async def turn_on(entity_id: str) -> bool:
 
 async def turn_off(entity_id: str) -> bool:
     return await call_service("homeassistant", "turn_off", {"entity_id": entity_id})
+
+
+async def get_history(entity_id: str, start, end) -> list:
+    """Return the recorder state history of one entity between start and end.
+
+    Uses /api/history/period with minimal_response: the first state carries
+    full attributes (unit), the others only state + last_changed.
+    Returns [] when unavailable (recorder purged, entity unknown, error).
+    """
+    if not entity_id:
+        return []
+    url = f"{HA_API}/history/period/{start.isoformat()}"
+    params = {
+        "filter_entity_id": entity_id,
+        "end_time": end.isoformat(),
+        "minimal_response": "true",
+        "significant_changes_only": "false",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.get(url, headers=_headers(), params=params)
+            if r.status_code != 200:
+                _LOGGER.warning("get_history %s -> %s", entity_id, r.status_code)
+                return []
+            data = r.json()
+            return data[0] if data else []
+    except Exception as exc:
+        _LOGGER.error("get_history %s error: %s", entity_id, exc)
+        return []

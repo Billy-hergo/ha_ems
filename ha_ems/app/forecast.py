@@ -6,7 +6,8 @@ Solar forecast: Forecast.Solar API (free, no API key required).
   dec = panel tilt 0-90° (0=horizontal, 90=vertical)
   az  = azimuth -180..180 from south (0=south, -90=east, 90=west)
 
-Consumption history: in-memory rolling buffer, per-hour-of-week average.
+Consumption history: rolling 4-week buffer (bootstrapped from HA's recorder),
+forecast per hour from weekday + all-days medians.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from datetime import datetime, timedelta
 _LOGGER = logging.getLogger(__name__)
 FORECAST_SOLAR_BASE = "https://api.forecast.solar/estimate"
 CONSUMPTION_PATH = "/data/consumption_history.json"
+DEFAULT_CONSUMPTION_W = 500.0   # used only when there is no history at all
 SOLAR_CALIB_PATH = "/data/solar_calibration.json"
 CALIB_ALPHA = 0.15        # EMA learning rate (slow, robust to noisy days)
 CALIB_MIN_FC_W = 100      # ignore hours where the forecast is essentially night
@@ -118,11 +120,11 @@ async def fetch_solar_forecast(
 
 class ConsumptionHistory:
     """
-    Rolling in-memory buffer of house consumption readings.
-    Computes per-hour-of-week average for the forecasting window.
+    Rolling buffer (4 weeks) of house consumption readings, keyed by
+    hour-of-week. Finished hours are compacted to their mean on save.
     """
 
-    def __init__(self, max_days: int = 7, path: str = CONSUMPTION_PATH):
+    def __init__(self, max_days: int = 28, path: str = CONSUMPTION_PATH):
         self._max_days = max_days
         self._path = path
         # hour_of_week (0..167) -> list[(epoch_float, watts)]
@@ -146,9 +148,30 @@ class ConsumptionHistory:
             _LOGGER.error("Failed to load consumption history: %s", exc)
             self._data = defaultdict(list)
 
+    def compact(self, now: datetime | None = None) -> None:
+        """Replace the raw samples of each finished hour by their mean.
+
+        The forecast only uses per-hour means, so this is lossless for it and
+        keeps 4 weeks of history at ~4 700 entries instead of ~40 000.
+        """
+        cur_hour = (now or datetime.now()).replace(minute=0, second=0, microsecond=0).timestamp()
+        for key, entries in self._data.items():
+            groups: dict = defaultdict(list)
+            keep = []
+            for e, w in entries:
+                h0 = e - (e % 3600) if e < cur_hour else None
+                if h0 is None:
+                    keep.append((e, w))
+                else:
+                    groups[h0].append(w)
+            # epoch % 3600 is a full hour in every whole-hour-offset time zone
+            merged = [(h0 + 1800, round(sum(ws) / len(ws), 1)) for h0, ws in groups.items()]
+            self._data[key] = sorted(merged + keep)
+
     def save(self) -> None:
         if not self._path:
             return
+        self.compact()
         try:
             data = {str(k): v for k, v in self._data.items() if v}
             with open(self._path, "w") as f:
@@ -170,24 +193,139 @@ class ConsumptionHistory:
         if len(self._data[key]) > self._max_days * 120:
             self._data[key] = self._data[key][-self._max_days * 120:]
 
+    def record_hour_mean(self, hour_start: datetime, watts: float) -> bool:
+        """Record an hourly mean imported from HA's recorder history.
+
+        Skipped when live samples already exist for that hour (the live data is
+        more detailed) or when this hour was already imported.
+        """
+        if watts is None or watts < 0:
+            return False
+        key = hour_start.weekday() * 24 + hour_start.hour
+        t0 = hour_start.timestamp()
+        t1 = t0 + 3600
+        if any(t0 <= e < t1 for e, _ in self._data.get(key, [])):
+            return False
+        cutoff = (datetime.now() - timedelta(days=self._max_days)).timestamp()
+        if t0 < cutoff:
+            return False
+        self._data[key].append((t0 + 1800, float(watts)))
+        self._data[key].sort()
+        return True
+
+    # ── Forecast ──────────────────────────────────────────────────────────────
+
+    def _daily_means(self, key: int) -> list:
+        """[(date, mean_watts)] for one hour-of-week bucket, one entry per day."""
+        days: dict = defaultdict(list)
+        for epoch, w in self._data.get(key, []):
+            days[datetime.fromtimestamp(epoch).date()].append(w)
+        return [(d, sum(ws) / len(ws)) for d, ws in sorted(days.items())]
+
     def forecast_next_24h(self, now: datetime) -> dict:
         """
-        Return {hour_key: avg_watts} for the next 24 hours.
-        Falls back to 500 W for hours with no history.
+        Return {hour_key: watts} for the next 24 hours.
+
+        For each hour, blends two robust estimates (medians of per-day means,
+        so one unusual day does not dominate):
+          * the same hour on the same weekday (captures weekly routines);
+          * the same hour on every day (much more data).
+        The weekday estimate gains weight as more weeks are recorded.
+        Hours never observed use the median of all observed hours;
+        DEFAULT_CONSUMPTION_W is used only when there is no history at all.
         """
+        by_hour: dict = {}
+        all_means: list = []
+        for key in range(168):
+            means = [m for _, m in self._daily_means(key)]
+            if means:
+                by_hour.setdefault(key % 24, []).extend(means)
+                all_means.extend(means)
+        overall = _median(all_means) if all_means else DEFAULT_CONSUMPTION_W
+
         result = {}
         for h in range(24):
             future = now + timedelta(hours=h)
-            key = future.weekday() * 24 + future.hour
-            readings = self._data.get(key, [])
-            avg = sum(w for _, w in readings) / len(readings) if readings else 500.0
-            result[future.strftime("%Y-%m-%dT%H:00")] = round(avg, 1)
+            same_day = [m for _, m in self._daily_means(future.weekday() * 24 + future.hour)]
+            any_day = by_hour.get(future.hour, [])
+            if not any_day:
+                est = overall
+            elif not same_day:
+                est = _median(any_day)
+            else:
+                w = len(same_day) / (len(same_day) + 2.0)
+                est = w * _median(same_day) + (1 - w) * _median(any_day)
+            result[future.strftime("%Y-%m-%dT%H:00")] = round(est, 1)
         return result
 
     @property
+    def days_recorded(self) -> int:
+        """Number of distinct days with at least one reading."""
+        return len({datetime.fromtimestamp(e).date()
+                    for v in self._data.values() for e, _ in v})
+
+    @property
     def has_enough_data(self) -> bool:
-        """True once we have at least ~100 readings (roughly 1–2 h of data)."""
-        return sum(len(v) for v in self._data.values()) > 100
+        """True once at least one full day of readings is available."""
+        return len({k % 24 for k, v in self._data.items() if v}) >= 24
+
+
+def _median(values: list) -> float:
+    vals = sorted(values)
+    n = len(vals)
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def hourly_means_from_history(states: list, now: datetime,
+                              unit_factor: float = 1.0,
+                              min_coverage_s: float = 1800) -> dict:
+    """Time-weighted hourly means from a HA recorder state history.
+
+    `states` is one entity's list from /api/history/period (each item has a
+    `state` and `last_changed`, or the compact `s` / `lc`). Each value holds
+    until the next change. Returns {naive local hour start: watts} for the
+    complete hours before `now` that are covered for at least
+    `min_coverage_s` seconds (unavailable/unknown periods are not counted).
+    """
+    points = []
+    for st in states:
+        raw = st.get("state", st.get("s"))
+        ts = st.get("last_changed") or st.get("lc") or st.get("last_updated") or st.get("lu")
+        if ts is None:
+            continue
+        try:
+            if isinstance(ts, (int, float)):
+                t = datetime.fromtimestamp(float(ts))
+            else:
+                t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                if t.tzinfo is not None:
+                    t = t.astimezone().replace(tzinfo=None)
+        except (ValueError, TypeError):
+            continue
+        try:
+            val = float(raw) * unit_factor
+        except (ValueError, TypeError):
+            val = None            # unavailable / unknown: a gap
+        points.append((t, val))
+    points.sort(key=lambda p: p[0])
+
+    end_limit = now.replace(minute=0, second=0, microsecond=0)
+    acc: dict = defaultdict(lambda: [0.0, 0.0])   # hour -> [sum(w·s), seconds]
+    for i, (t, val) in enumerate(points):
+        if val is None or val < 0:
+            continue
+        t_end = points[i + 1][0] if i + 1 < len(points) else now
+        t_end = min(t_end, end_limit)
+        cur = t
+        while cur < t_end:
+            hour = cur.replace(minute=0, second=0, microsecond=0)
+            nxt = min(hour + timedelta(hours=1), t_end)
+            secs = (nxt - cur).total_seconds()
+            acc[hour][0] += val * secs
+            acc[hour][1] += secs
+            cur = nxt
+    return {h: ws / secs for h, (ws, secs) in acc.items() if secs >= min_coverage_s}
 
 
 class SolarCalibration:

@@ -23,7 +23,8 @@ from .energy_html import ENERGY_HTML
 from .energy_log import EnergyLogger
 from .epex import fetch_prices, resolve_zone
 from .optimizer import EmsOptimizer, EmsSnapshot, EvSnapshot
-from .forecast import fetch_solar_forecast, ConsumptionHistory, SolarCalibration, is_daylight, solar_window
+from .forecast import (fetch_solar_forecast, ConsumptionHistory, SolarCalibration, is_daylight,
+                       solar_window, hourly_means_from_history)
 from .scheduler import build_schedule, current_scheduled_action, plan_summary
 from .settings import EmsSettings
 
@@ -221,11 +222,47 @@ async def rebuild_schedule() -> None:
         _LOGGER.error("Schedule build error: %s", exc)
 
 
+async def backfill_consumption(days: int = 28) -> None:
+    """Import past house consumption from HA's recorder.
+
+    Without this the forecast starts from scratch at every install and falls
+    back to a flat default. HA keeps ~10 days of state history by default, so
+    the forecast is useful from the first run. Fetched one day at a time to
+    keep each response small; hours already recorded live are skipped.
+    """
+    sensor = _settings.house_power_sensor
+    if not sensor:
+        return
+    now = datetime.now()
+    imported = 0
+    unit_factor = 1.0
+    for d in range(days, 0, -1):
+        start = (now - timedelta(days=d)).replace(minute=0, second=0, microsecond=0)
+        end = min(start + timedelta(days=1), now)
+        states = await ha_client.get_history(sensor, start.astimezone(), end.astimezone())
+        if not states:
+            continue
+        uom = ((states[0].get("attributes") or {}).get("unit_of_measurement") or "")
+        if uom:
+            unit_factor = 1000.0 if uom == "kW" else 1.0
+        for hour, watts in hourly_means_from_history(states, end, unit_factor).items():
+            if _consumption_history.record_hour_mean(hour, watts):
+                imported += 1
+    if imported:
+        _consumption_history.save()
+    _LOGGER.info("Consumption history: imported %d hours from HA recorder (%d days on record)",
+                 imported, _consumption_history.days_recorded)
+
+
 async def schedule_loop():
     """Rebuild the 24h schedule every 15 minutes (one EPEX slot).
 
     Receding horizon: each rebuild starts from the real SOC, so forecast
     errors are corrected at the next slot."""
+    try:
+        await backfill_consumption()
+    except Exception as exc:
+        _LOGGER.error("Consumption backfill error: %s", exc)
     await asyncio.sleep(15)  # brief startup delay for EPEX data
     while True:
         try:
@@ -532,6 +569,7 @@ async def api_forecast():
         "built_at": _schedule_built_at,
         "has_solar_forecast": bool(_solar_forecast),
         "has_history": _consumption_history.has_enough_data,
+        "history_days": _consumption_history.days_recorded,
         "solar_calibration": {
             "mean_factor": _solar_calib.mean_factor,
             "hours_learned": _solar_calib.hours_learned,
@@ -655,6 +693,11 @@ async def api_update_settings(body: SettingsUpdate):
         _loop_task = asyncio.create_task(ems_loop())
     if any(k in data for k in ("panel_kwp","latitude","longitude","panel_tilt","panel_azimuth")):
         _solar_fetched_at = None  # invalidate cache so the rebuild refetches solar
+    if "house_power_sensor" in data:
+        async def _backfill_then_rebuild():
+            await backfill_consumption()
+            await rebuild_schedule()
+        asyncio.create_task(_backfill_then_rebuild())
     if any(k in data for k in ("panel_kwp","latitude","longitude","panel_tilt","panel_azimuth",
                                "battery_capacity_kwh","battery_roundtrip_efficiency",
                                "battery_cycle_cost","allow_battery_export",
@@ -1332,7 +1375,7 @@ const I18N = {
         fc_solar:'Forecast solar (kW)', fc_conso:'Forecast consumption (kW)',
         act_charge:'Charge', act_discharge:'Discharge', act_idle:'Idle', act_standby:'Hold',
         updated:'updated', solar_fc_on:'solar forecast', solar_fc_off:'no solar forecast',
-        hist_ok:'consumption history OK', hist_default:'default consumption',
+        hist_ok:'consumption history OK', hist_default:'default consumption', days:'days',
         calib_learn:'solar calibration learning…', calib_home:'home calibration', calib_cells:'cells learned', calib_today:'today',
         cs_grid:'Grid', cs_house:'House', cs_solar:'Solar', cs_battery:'Battery', cs_consumed:'consumed', cs_produced:'produced',
         cs_revenue:'Revenue', cs_cost:'Expenses', cs_net:'Total', cs_exported_rev:'exported', cs_imported_cost:'imported', cs_net_sub:'net cost', cs_net_credit:'net credit', now:'Now',
@@ -1349,7 +1392,7 @@ const I18N = {
         fc_solar:'Solaire prévu (kW)', fc_conso:'Conso prévue (kW)',
         act_charge:'Charge', act_discharge:'Décharge', act_idle:'Repos', act_standby:'Réserve',
         updated:'màj', solar_fc_on:'prévision solaire', solar_fc_off:'sans prévision solaire',
-        hist_ok:'historique conso OK', hist_default:'conso par défaut',
+        hist_ok:'historique conso OK', hist_default:'conso par défaut', days:'jours',
         calib_learn:'calibration solaire en apprentissage…', calib_home:'calibration maison', calib_cells:'cellules apprises', calib_today:'aujourd\\'hui',
         cs_grid:'Réseau', cs_house:'Maison', cs_solar:'Solaire', cs_battery:'Batterie', cs_consumed:'consommé', cs_produced:'produit',
         cs_revenue:'Revenu', cs_cost:'Dépenses', cs_net:'Total', cs_exported_rev:'exporté', cs_imported_cost:'importé', cs_net_sub:'coût net', cs_net_credit:'crédit net', now:'Auj.',
@@ -1913,7 +1956,7 @@ function renderForecast(d) {
     const bits = [];
     if (d.built_at) bits.push(t('updated')+' '+new Date(d.built_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}));
     bits.push(d.has_solar_forecast ? '☀ '+t('solar_fc_on') : t('solar_fc_off'));
-    bits.push(d.has_history ? t('hist_ok') : t('hist_default'));
+    bits.push(d.has_history ? t('hist_ok') + (d.history_days ? ' (' + d.history_days + ' ' + t('days') + ')' : '') : t('hist_default'));
     if (d.summary && d.summary.priced_slots) bits.push('💶 ' + d.summary.planned_cost_eur.toFixed(2) + ' € (' + (d.summary.savings_eur >= 0 ? '−' : '+') + Math.abs(d.summary.savings_eur).toFixed(2) + ' € vs no battery)');
     status.textContent = '· ' + bits.join(' · ');
   }
