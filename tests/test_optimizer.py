@@ -15,6 +15,32 @@ def test_mode_off_is_idle():
     assert d.reason == "EMS is off"
 
 
+def test_mode_manual_makes_no_decision():
+    # Even with a big surplus and a plugged-in car, MANUAL leaves everything
+    # to the user: no battery action, no EV decision, an explicit reason.
+    ev = EvSnapshot(name="Car", charger_switch="switch.car", soc_pct=40,
+                    target_soc=80, connected=True)
+    d = _decide(mode="manual", battery_soc_pct=5, battery_min_soc=10, evs=[ev],
+                solar_power_w=5000, house_power_w=500)
+    assert d.battery == opt.BAT_IDLE
+    assert d.ev_decisions == []
+    assert "manual" in d.reason.lower()
+    assert d.solar_surplus_w == 4500       # still computed for display
+
+
+def test_mode_off_makes_no_ev_decision():
+    ev = EvSnapshot(name="Car", charger_switch="switch.car", soc_pct=40,
+                    target_soc=80, connected=True)
+    assert _decide(mode="off", evs=[ev], solar_power_w=5000).ev_decisions == []
+
+
+def test_only_manual_and_off_are_hands_off():
+    assert not opt.ems_controls_switches(opt.MODE_MANUAL)
+    assert not opt.ems_controls_switches(opt.MODE_OFF)
+    for mode in (opt.MODE_AUTO, opt.MODE_ECO, opt.MODE_CHEAP):
+        assert opt.ems_controls_switches(mode)
+
+
 def test_battery_below_min_forces_charge():
     d = _decide(mode="auto", battery_soc_pct=5, battery_min_soc=10)
     assert d.battery == opt.BAT_CHARGE

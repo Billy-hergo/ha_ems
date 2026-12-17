@@ -2,7 +2,7 @@
 
 A Home Assistant add-on that optimizes solar self-consumption, battery cycling, and EV charging using a rule-based engine and real-time EPEX SPOT day-ahead prices. Everything is configured from a built-in ingress dashboard — no YAML required.
 
-![Version](https://img.shields.io/badge/version-0.7.1-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
+![Version](https://img.shields.io/badge/version-0.7.2-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
 
 ---
 
@@ -305,11 +305,13 @@ Only acts on tariff:
 
 ### MANUAL
 
-No automatic actions. User controls switches directly via HA.
+No automatic actions: the EMS sends **no command** to the battery switches (charge / discharge / standby) or the EV charger switches. You control them yourself from HA or your own automations, and they keep the state you set.
+
+Everything else keeps running: readings, energy accounting, forecasts and the 24h plan, and the `sensor.ha_ems_*` sensors are still updated each cycle (battery decision `idle`, reason *Manual mode — EMS not controlling the battery or EV chargers*; solar surplus is still computed).
 
 ### OFF
 
-Optimizer does nothing. All switches remain in their last state.
+The optimizer makes no decision and, as in MANUAL, **no switch command is sent**: all switches remain in their last state. The sensors are still updated (battery decision `idle`, reason *EMS is off*, solar surplus `0`).
 
 ---
 

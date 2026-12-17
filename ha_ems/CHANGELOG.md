@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.2
+
+### Fixed
+- **Modes Manuel et Arrêt** : l'EMS n'envoie plus aucune commande aux
+  interrupteurs de la batterie (charge, décharge, réserve) ni des bornes de
+  recharge. Avant, la décision « idle » de ces modes **éteignait les
+  interrupteurs de la batterie à chaque cycle** (toutes les 60 s par défaut),
+  ce qui annulait tout pilotage manuel. Les mesures, le plan 24 h et les
+  capteurs `sensor.ha_ems_*` continuent d'être mis à jour.
+- Un changement de mode en cours de cycle ne laisse plus passer une décision
+  calculée dans l'ancien mode.
+
+### Changed
+- En mode Manuel, la raison affichée l'indique clairement : « Manual mode —
+  EMS not controlling the battery or EV chargers ».
+
 ## 0.7.1
 
 ### Added
