@@ -19,6 +19,7 @@ import httpx
 _LOGGER = logging.getLogger(__name__)
 
 HA_API = "http://supervisor/core/api"
+_ON_STATES = {"on", "true", "yes", "connected", "plugged", "plugged_in", "charging", "home"}
 
 
 def _headers() -> dict:
@@ -69,7 +70,11 @@ async def get_bool(entity_id: str) -> bool:
     if not entity_id:
         return False
     data = await get_state(entity_id)
-    return data is not None and data.get("state") == "on"
+    if data is None:
+        return False
+    # Switches say "on"; plug/connection sensors of car and charger
+    # integrations often say "plugged", "connected", "true"...
+    return str(data.get("state", "")).lower() in _ON_STATES
 
 
 async def call_service(domain: str, service: str, data: dict) -> bool:

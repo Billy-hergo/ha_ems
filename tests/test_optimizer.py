@@ -118,3 +118,89 @@ def test_plan_grid_charge_also_charges_ev():
         mode="auto", now=datetime(2026, 6, 17, 3, 0), evs=[ev], battery_soc_pct=50,
         scheduled_battery="charge", scheduled_grid_charge=True))
     assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+
+
+# ── EV charging ──────────────────────────────────────────────────────────────
+
+from datetime import timedelta
+
+from optimizer import ev_load_w
+
+
+def _ev(**kw):
+    base = dict(name="Car", charger_switch="switch.car", soc_pct=40, target_soc=80,
+                departure_time="07:00", max_charge_w=7400, capacity_kwh=60,
+                connected=True, min_charge_w=1400)
+    base.update(kw)
+    return EvSnapshot(**base)
+
+
+def _snap(ev, **kw):
+    base = dict(mode="auto", now=datetime(2026, 6, 17, 12, 0), evs=[ev],
+                battery_soc_pct=50, scheduled_battery="idle")
+    base.update(kw)
+    return EmsSnapshot(**base)
+
+
+def test_small_surplus_does_not_start_a_7kw_charge():
+    ev = _ev()
+    d = EmsOptimizer().decide(_snap(ev, solar_power_w=1000, house_power_w=500))
+    assert d.ev_decisions[0]["decision"] == opt.EV_PAUSE
+
+
+def test_ev_on_surplus_does_not_flap_when_house_sensor_includes_it():
+    o = EmsOptimizer()
+    ev = _ev()
+    d = o.decide(_snap(ev, solar_power_w=5000, house_power_w=500))
+    assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+    # Next cycle: the house sensor now includes the 4 kW the car draws.
+    ev2 = _ev(power_w=4000, switch_on=True)
+    d = o.decide(_snap(ev2, solar_power_w=5000, house_power_w=4500,
+                       now=datetime(2026, 6, 17, 12, 1)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+
+
+def test_solar_charge_hysteresis_and_dwell():
+    o = EmsOptimizer()
+    t0 = datetime(2026, 6, 17, 12, 0)
+    o.decide(_snap(_ev(), solar_power_w=3000, house_power_w=500, now=t0))
+    # A cloud: surplus drops to 600 W (< 50 % of min) only 2 min later → held.
+    d = o.decide(_snap(_ev(switch_on=True, power_w=1400), solar_power_w=1500,
+                       house_power_w=2300, now=t0 + timedelta(minutes=2)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+    assert "holding" in d.ev_decisions[0]["reason"]
+    # After the dwell time it stops.
+    d = o.decide(_snap(_ev(switch_on=True, power_w=1400), solar_power_w=1500,
+                       house_power_w=2300, now=t0 + timedelta(minutes=6)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_PAUSE
+
+
+def test_unknown_soc_is_not_an_emergency():
+    d = EmsOptimizer().decide(_snap(_ev(soc_pct=None), now=datetime(2026, 6, 17, 6, 30)))
+    assert "urgent" not in d.reason.lower()
+
+
+def test_ev_follows_its_cheap_slot_plan():
+    d = EmsOptimizer().decide(_snap(_ev(planned_charge=True), now=datetime(2026, 6, 17, 2, 0)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+    d = EmsOptimizer().decide(_snap(_ev(planned_charge=False), now=datetime(2026, 6, 17, 22, 0)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_PAUSE   # no blind 21:00 window
+    assert "cheaper slot" in d.ev_decisions[0]["reason"]
+
+
+def test_battery_does_not_discharge_into_the_car():
+    d = EmsOptimizer().decide(_snap(_ev(planned_charge=True), scheduled_battery="discharge",
+                                    now=datetime(2026, 6, 17, 2, 0)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_CHARGE
+    assert d.battery == opt.BAT_STANDBY
+
+
+def test_unplugged_car_is_paused():
+    d = EmsOptimizer().decide(_snap(_ev(connected=False, planned_charge=True)))
+    assert d.ev_decisions[0]["decision"] == opt.EV_PAUSE
+
+
+def test_ev_load_removed_only_if_house_sensor_includes_it():
+    evs = [_ev(power_w=3000)]
+    assert ev_load_w(evs, house_w=3500) == 3000      # house includes the car
+    assert ev_load_w(evs, house_w=400) == 0.0        # house sensor excludes it

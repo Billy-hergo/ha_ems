@@ -179,3 +179,43 @@ def test_price_at_converts_local_to_utc():
     } for h in range(24)]
     # Summer in Brussels is CEST (UTC+2): local 14:00 -> 12:00 UTC -> price 12.0
     assert scheduler._price_at(prices, datetime(2026, 6, 17, 14, 0)) == 12.0
+
+
+# ── EV charging plan ─────────────────────────────────────────────────────────
+
+from scheduler import plan_ev_charging
+
+
+def test_ev_plan_picks_cheapest_slots_before_departure():
+    buy = _prices(lambda h: 0.10 if h in (2, 3) else 0.30)
+    slots = _build(epex_buy_prices=buy, now=datetime(2026, 6, 17, 0, 0))
+    chosen = plan_ev_charging(slots, datetime(2026, 6, 17, 0, 0), soc_pct=50, target_soc=70,
+                              capacity_kwh=50, max_charge_w=7400, departure_hhmm="07:00")
+    # 10 kWh / 0.9 × 1.15 ≈ 12.8 kWh at 7.4 kW → 7 quarters, all at 02:00–03:59
+    assert chosen and all(t.hour in (2, 3) for t in chosen)
+    assert len(chosen) == 7
+
+
+def test_ev_plan_uses_solar_that_would_be_exported():
+    buy = _prices(lambda h: 0.30)
+    sell = _prices(lambda h: 0.02)
+    solar = _hourly(lambda h: 8000 if 11 <= h <= 14 else 0)
+    slots = _build(epex_buy_prices=buy, epex_sell_prices=sell, solar_forecast=solar,
+                   battery_soc_pct=95)
+    chosen = plan_ev_charging(slots, datetime(2026, 6, 17, 0, 0), soc_pct=60, target_soc=70,
+                              capacity_kwh=40, max_charge_w=3700, departure_hhmm="18:00")
+    assert chosen and all(11 <= t.hour <= 14 for t in chosen)
+
+
+def test_ev_plan_nothing_needed_or_unknown():
+    buy = _prices(lambda h: 0.2)
+    slots = _build(epex_buy_prices=buy)
+    now = datetime(2026, 6, 17, 0, 0)
+    assert plan_ev_charging(slots, now, 80, 80, 40, 7400, "07:00") == set()
+    assert plan_ev_charging(slots, now, None, 80, 40, 7400, "07:00") is None
+
+
+def test_ev_plan_waits_when_prices_do_not_reach_departure():
+    buy = _prices(lambda h: 0.2, n=6)            # prices known until 06:00 only
+    slots = _build(epex_buy_prices=buy)
+    assert plan_ev_charging(slots, datetime(2026, 6, 17, 0, 0), 40, 80, 40, 7400, "07:00") is None

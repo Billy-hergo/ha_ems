@@ -48,7 +48,34 @@
   - historique conservé **13 mois**, compacté en une moyenne par heure ;
   - le forfait 500 W ne sert plus que s'il n'existe **aucun** historique.
 
+- **Recharge des véhicules électriques revue** :
+  - **planification** : la recharge est placée sur les **créneaux les moins
+    chers avant l'heure de départ** (le solaire qui serait exporté compte au
+    prix de revente), au lieu de démarrer dès 21 h quel que soit le prix. Si
+    les prix jusqu'au départ ne sont pas encore publiés, l'add-on attend ;
+  - **plus de marche/arrêt en boucle au soleil** : le surplus est calculé
+    **hors voiture** (le capteur maison l'incluait, la recharge annulait le
+    surplus et s'arrêtait au cycle suivant) ;
+  - la recharge solaire démarre seulement si le surplus couvre la **puissance
+    minimale du chargeur** (1,4 kW par défaut), continue tant qu'il en couvre la
+    moitié, et chaque décision est **tenue au moins 5 minutes** ;
+  - un **SOC indisponible** n'est plus lu comme 0 % (ce qui déclenchait une
+    fausse « recharge urgente ») ;
+  - détection **branché / débranché** par un capteur dédié ou par la puissance
+    mesurée, au lieu de « SOC < 100 % » ;
+  - la **batterie maison ne se vide plus dans la voiture** pendant une recharge
+    réseau ;
+  - l'interrupteur du chargeur n'est commandé que **quand il doit changer**
+    (plus d'appel on/off toutes les minutes) ;
+  - la raison de chaque décision s'affiche sur la carte du véhicule et dans
+    l'attribut `reason` de `sensor.ha_ems_ev_<nom>_decision`.
+- **La recharge de la voiture est retirée de la consommation maison** apprise
+  (sinon la prévision apprenait de faux pics), quand un capteur de puissance
+  du véhicule est configuré.
+
 ### Added
+- Par véhicule : **capteur de puissance de recharge** (recommandé),
+  **capteur « branché »** (optionnel) et **puissance minimale** du chargeur.
 - Réglages **Rendement aller-retour** (85 %), **Coût d'usure batterie**
   (0,02 €/kWh déchargé) et **Export batterie vers le réseau** (désactivé par
   défaut) dans le groupe *Forecast & Panel*.

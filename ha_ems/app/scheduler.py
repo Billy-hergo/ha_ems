@@ -306,6 +306,75 @@ def plan_summary(schedule: list) -> dict:
     }
 
 
+EV_CHARGER_EFFICIENCY = 0.9   # AC grid → car battery
+EV_PLAN_MARGIN = 1.15         # plan a bit more: chargers taper near full
+
+
+def next_departure(now: datetime, departure_hhmm: str) -> Optional[datetime]:
+    try:
+        h, m = map(int, departure_hhmm.split(":"))
+    except (ValueError, AttributeError):
+        return None
+    dep = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if dep <= now:
+        dep += timedelta(days=1)
+    return dep
+
+
+def plan_ev_charging(schedule: list, now: datetime, soc_pct: Optional[float],
+                     target_soc: float, capacity_kwh: float, max_charge_w: float,
+                     departure_hhmm: str) -> Optional[set]:
+    """Choose the cheapest slots to charge an EV before its departure.
+
+    Each priced slot between now and departure is given the marginal cost of
+    running the charger there, from the battery plan: solar that the plan would
+    export is worth only the sell price, the rest costs the buy price. The
+    cheapest slots are picked until the energy needed (plus a taper margin) is
+    covered. Returns the set of chosen slot start times (empty: nothing needed),
+    or None when it cannot plan (no SOC, no prices) — the caller then falls
+    back to its simple rules.
+    """
+    if soc_pct is None or capacity_kwh <= 0 or max_charge_w <= 0:
+        return None
+    need_kwh = max(0.0, target_soc - soc_pct) / 100.0 * capacity_kwh
+    if need_kwh <= 0.05:
+        return set()
+    need_kwh = need_kwh / EV_CHARGER_EFFICIENCY * EV_PLAN_MARGIN
+    dep = next_departure(now, departure_hhmm)
+    if dep is None:
+        return None
+    priced_end = max((s.end for s in schedule or [] if s.epex_buy_price is not None),
+                     default=None)
+    if priced_end is None or priced_end < dep:
+        # Prices up to departure are not known yet (tomorrow's are published
+        # around 13:00): don't commit to today's prices, wait for them.
+        return None
+    max_kw = max_charge_w / 1000.0
+    cands = []
+    for s in schedule or []:
+        if s.epex_buy_price is None or s.end <= now or s.hour >= dep:
+            continue
+        start = max(s.hour, now)
+        end = min(s.end, dep)
+        dt = (end - start).total_seconds() / 3600.0
+        if dt <= 0:
+            continue
+        export_kw = max(0.0, -s.grid_kw)
+        sell = s.epex_sell_price if s.epex_sell_price is not None else 0.0
+        free = min(export_kw, max_kw)
+        cost = (free * sell + (max_kw - free) * s.epex_buy_price) / max_kw
+        cands.append((cost, s.hour, max_kw * dt))
+    if not cands:
+        return None
+    chosen, got = set(), 0.0
+    for cost, start, kwh in sorted(cands):
+        if got >= need_kwh:
+            break
+        chosen.add(start)
+        got += kwh
+    return chosen
+
+
 def current_scheduled_action(schedule: list, now: datetime) -> Optional[ScheduleSlot]:
     """Return the ScheduleSlot covering `now`, or None (no plan / plan expired)."""
     for slot in schedule or []:

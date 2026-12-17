@@ -22,10 +22,10 @@ from . import ha_client, settings as settings_module
 from .energy_html import ENERGY_HTML
 from .energy_log import EnergyLogger
 from .epex import fetch_prices, resolve_zone
-from .optimizer import EmsOptimizer, EmsSnapshot, EvSnapshot
+from .optimizer import EV_PRESENT_W, EmsOptimizer, EmsSnapshot, EvSnapshot, ev_load_w
 from .forecast import (fetch_solar_forecast, ConsumptionHistory, SolarCalibration, is_daylight,
                        solar_window, hourly_means_from_history)
-from .scheduler import build_schedule, current_scheduled_action, plan_summary
+from .scheduler import build_schedule, current_scheduled_action, plan_ev_charging, plan_summary
 from .settings import EmsSettings
 
 logging.basicConfig(level=logging.INFO)
@@ -371,25 +371,58 @@ async def run_optimizer():
         effective_injection   = None
 
     ev_snapshots: list[EvSnapshot] = []
+    now_dt = datetime.now()
     for ev_cfg in s.evs:
-        soc_sensor = ev_cfg.get("soc_sensor", "")
-        charger_sw = ev_cfg.get("charger_switch", "")
-        ev_soc = await ha_client.get_float(soc_sensor) if soc_sensor else None
-        ev_on  = await ha_client.get_bool(charger_sw)  if charger_sw  else False
-        connected = ev_on or (ev_soc is not None and ev_soc < 100)
+        soc_sensor   = ev_cfg.get("soc_sensor", "")
+        charger_sw   = ev_cfg.get("charger_switch", "")
+        power_sensor = ev_cfg.get("power_sensor", "")
+        plug_sensor  = ev_cfg.get("plug_sensor", "")
+        # An unavailable SOC is unknown, never 0 % (that used to fake an
+        # "urgent" charge whenever the car's cloud API was down).
+        ev_soc = await ha_client.get_float(soc_sensor, default=-1.0) if soc_sensor else None
+        if ev_soc is not None and ev_soc < 0:
+            ev_soc = None
+        ev_on  = await ha_client.get_bool(charger_sw) if charger_sw else False
+        ev_pw  = await ha_client.get_float(power_sensor, default=-1.0) if power_sensor else None
+        if ev_pw is not None and ev_pw < 0:
+            ev_pw = None
+        # Plugged in? A plug sensor is authoritative; otherwise the car is
+        # plugged when it draws power, and assumed plugged when we can't tell
+        # (charging an absent car only flips a switch).
+        if plug_sensor:
+            connected = await ha_client.get_bool(plug_sensor)
+        elif ev_pw is not None and ev_pw > EV_PRESENT_W:
+            connected = True
+        else:
+            connected = ev_soc is None or ev_soc < float(ev_cfg.get("target_soc", 80))
+        target = float(ev_cfg.get("target_soc", 80))
+        cap    = float(ev_cfg.get("capacity_kwh", 40))
+        max_w  = float(ev_cfg.get("max_charge_w", 7400))
+        dep    = ev_cfg.get("departure_time", "07:00")
+        planned = None
+        if connected and s.mode == "auto":
+            slots = plan_ev_charging(_schedule, now_dt, ev_soc, target, cap, max_w, dep)
+            if slots is not None:
+                cur = current_scheduled_action(_schedule, now_dt)
+                planned = bool(cur and cur.hour in slots)
         ev_snapshots.append(EvSnapshot(
             name=ev_cfg.get("name", "EV"),
             charger_switch=charger_sw,
             soc_pct=ev_soc,
-            target_soc=float(ev_cfg.get("target_soc", 80)),
-            departure_time=ev_cfg.get("departure_time", "07:00"),
-            max_charge_w=float(ev_cfg.get("max_charge_w", 7400)),
-            capacity_kwh=float(ev_cfg.get("capacity_kwh", 40)),
+            target_soc=target,
+            departure_time=dep,
+            max_charge_w=max_w,
+            capacity_kwh=cap,
             connected=connected,
+            power_w=ev_pw,
+            min_charge_w=float(ev_cfg.get("min_charge_w", 1400)),
+            switch_on=ev_on,
+            planned_charge=planned,
         ))
 
-    # Use house sensor directly; no calculation
-    _eff_house = house_w if house_w is not None else None
+    # House consumption without the EV chargers (they are planned separately;
+    # leaving them in would teach the forecast fake "Tuesday 19:00" peaks).
+    _eff_house = house_w - ev_load_w(ev_snapshots, house_w) if house_w is not None else None
 
     # ── Energy accounting (kWh): prefer real cumulative meters, fall back to
     # integrating the matching power sensor. € is always computed from EPEX. ──
@@ -479,11 +512,17 @@ async def run_optimizer():
         else:
             await ha_client.turn_off(s.battery_standby_switch)
 
+    # Only send a command when the switch must change: re-sending on/off every
+    # cycle spams HA and some chargers/cars react badly to it.
+    sw_state = {ev.charger_switch: ev.switch_on for ev in ev_snapshots}
     for ev_dec in decision.ev_decisions:
         sw = ev_dec.get("charger_switch", "")
         if not sw:
             continue
-        if ev_dec["decision"] == "charge":
+        want_on = ev_dec["decision"] == "charge"
+        if sw_state.get(sw) == want_on:
+            continue
+        if want_on:
             await ha_client.turn_on(sw)
         else:
             await ha_client.turn_off(sw)
@@ -501,7 +540,8 @@ async def run_optimizer():
         safe_name = ev_snap.name.lower().replace(" ", "_").replace("-", "_")
         await ha_client.set_entity_state(
             f"sensor.ha_ems_ev_{safe_name}_decision", ev_dec["decision"],
-            {"friendly_name": f"EMS {ev_snap.name} Decision", "icon": "mdi:car-electric"})
+            {"friendly_name": f"EMS {ev_snap.name} Decision", "icon": "mdi:car-electric",
+             "reason": ev_dec.get("reason", "")})
 
     ev_state_list = []
     for ev_snap, ev_dec in zip(ev_snapshots, decision.ev_decisions):
@@ -510,6 +550,8 @@ async def run_optimizer():
             "decision": ev_dec["decision"],
             "soc": round(ev_snap.soc_pct) if ev_snap.soc_pct is not None else None,
             "connected": ev_snap.connected,
+            "power_w": round(ev_snap.power_w) if ev_snap.power_w is not None else None,
+            "reason": ev_dec.get("reason", ""),
         })
 
     _last_state = {
@@ -1566,7 +1608,9 @@ function setupCombo(fieldKey, allEntities, currentVal, isSwitch, wantedUnits) {
   if (!wantedUnits) wantedUnits = FIELD_UNITS[fieldKey] || [];
 
   let pool;
-  if (isSwitch) {
+  if (isSwitch === 'binary') {
+    pool = allEntities.filter(e => e.entity_id.startsWith('binary_sensor.')||e.entity_id.startsWith('sensor.'));
+  } else if (isSwitch) {
     pool = allEntities.filter(e => e.entity_id.startsWith('switch.')||e.entity_id.startsWith('input_boolean.'));
   } else if (wantedUnits.length) {
     const pref = allEntities.filter(e =>
@@ -1772,11 +1816,14 @@ function _evEntryHtml(i, ev) {
     +'<div class="field"><label>Name</label><input type="text" id="ev_name_'+i+'" value="'+(ev.name||'')+'"></div>'
     +'<div class="field"><label>Charger switch</label><div class="combo"><input class="combo-input" id="s_ev_charger_'+i+'" placeholder="Search switch..." autocomplete="off"><ul class="combo-list" id="sl_ev_charger_'+i+'"></ul></div></div>'
     +'<div class="field"><label>SOC sensor (%)</label><div class="combo"><input class="combo-input" id="s_ev_soc_'+i+'" placeholder="Search % sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_soc_'+i+'"></ul></div></div>'
+    +'<div class="field"><label>Charging power sensor (W) — recommended</label><div class="combo"><input class="combo-input" id="s_ev_power_'+i+'" placeholder="Search W sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_power_'+i+'"></ul></div></div>'
+    +'<div class="field"><label>Plugged-in sensor (optional)</label><div class="combo"><input class="combo-input" id="s_ev_plug_'+i+'" placeholder="Search binary sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_plug_'+i+'"></ul></div></div>'
     +'<div class="ev-fields-grid">'
     +'<div class="field"><label>Target SOC (%)</label><input type="number" id="ev_target_soc_'+i+'" value="'+(ev.target_soc!=null?ev.target_soc:80)+'" min="20" max="100"></div>'
     +'<div class="field"><label>Departure</label><input type="time" id="ev_departure_'+i+'" value="'+(ev.departure_time||'07:00')+'"></div>'
     +'<div class="field"><label>Max (W)</label><input type="number" id="ev_max_w_'+i+'" value="'+(ev.max_charge_w!=null?ev.max_charge_w:7400)+'" min="1000" max="22000"></div>'
     +'<div class="field"><label>Capacité (kWh)</label><input type="number" id="ev_capacity_'+i+'" value="'+(ev.capacity_kwh!=null?ev.capacity_kwh:40)+'" min="5" max="200"></div>'
+    +'<div class="field"><label>Min (W)</label><input type="number" id="ev_min_w_'+i+'" value="'+(ev.min_charge_w!=null?ev.min_charge_w:1400)+'" min="500" max="11000"></div>'
     +'</div></div>';
 }
 
@@ -1784,6 +1831,8 @@ function _setupEvCombos(i, ev) {
   ev = ev || {};
   setupCombo('ev_charger_'+i, _allEntities, ev.charger_switch||'', true, null);
   setupCombo('ev_soc_'+i,     _allEntities, ev.soc_sensor||'',    false, ['%']);
+  setupCombo('ev_power_'+i,   _allEntities, ev.power_sensor||'',  false, ['W','kW']);
+  setupCombo('ev_plug_'+i,    _allEntities, ev.plug_sensor||'',   'binary', null);
 }
 
 function addEv() {
@@ -1807,6 +1856,9 @@ async function saveEvFleet() {
       name:           document.getElementById('ev_name_'+i) ? document.getElementById('ev_name_'+i).value : 'EV',
       charger_switch: getComboValue('ev_charger_'+i),
       soc_sensor:     getComboValue('ev_soc_'+i),
+      power_sensor:   getComboValue('ev_power_'+i),
+      plug_sensor:    getComboValue('ev_plug_'+i),
+      min_charge_w:   parseInt((document.getElementById('ev_min_w_'+i)||{value:1400}).value),
       target_soc:     parseInt((document.getElementById('ev_target_soc_'+i)||{value:80}).value),
       departure_time: (document.getElementById('ev_departure_'+i)||{value:'07:00'}).value,
       max_charge_w:   parseInt((document.getElementById('ev_max_w_'+i)||{value:7400}).value),
@@ -1827,11 +1879,13 @@ function renderEvCards(evs) {
   socEl.innerHTML = evs.map(function(ev) {
     return '<div class="card"><div class="card-label">'+ev.name+'</div>'
       +'<div class="card-value">'+(ev.soc!=null ? ev.soc+'%' : '--')+'</div>'
-      +'<div class="card-sub">'+(ev.connected ? 'Connected' : 'Disconnected')+'</div></div>';
+      +'<div class="card-sub">'+(ev.connected ? 'Connected' : 'Disconnected')
+      +(ev.power_w != null && ev.power_w > 0 ? ' · ' + (ev.power_w/1000).toFixed(1) + ' kW' : '')+'</div></div>';
   }).join('');
   decEl.innerHTML = evs.map(function(ev) {
     return '<div class="card"><div class="card-label">'+ev.name+'</div>'
-      +'<div>'+badge(ev.decision, EV_MAP)+'</div></div>';
+      +'<div>'+badge(ev.decision, EV_MAP)+'</div>'
+      +(ev.reason ? '<div class="card-sub">'+ev.reason+'</div>' : '')+'</div>';
   }).join('');
 }
 

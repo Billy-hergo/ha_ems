@@ -175,15 +175,26 @@ You can configure any number of vehicles. Each vehicle has its own card in the S
 |-------|---------|-------------|
 | Name | EV | Display name for this vehicle (e.g. "Skoda Enyaq") |
 | Charger switch | — | Switch to start/stop charging |
-| SOC sensor | — | EV state of charge (%) — optional; if absent, the optimizer assumes the vehicle needs charge when the switch is on |
+| SOC sensor | — | EV state of charge (%) — needed to plan the charge; an unavailable value is treated as unknown, never as 0 % |
+| Charging power sensor | — | **Recommended.** Power drawn by the charger (W/kW). Used to remove the car from the house load (no on/off flapping on solar, clean consumption history) and to detect that the car is plugged in |
+| Plugged-in sensor | — | Optional binary sensor (`on` / `plugged` / `connected`…). Without it, the car counts as plugged when it draws power, or when its SOC is below target |
 | Target SOC | 80% | Charge EV up to this level |
-| Departure time | 07:00 | Used to define the overnight charge window (21:00 → departure) |
+| Departure time | 07:00 | The car must reach the target SOC by then |
 | Max charge power | 7400 W | EV charger power limit |
-| Capacity | 40 kWh | Battery capacity — used to calculate urgency (hours needed to reach target SOC) |
+| Min charge power | 1400 W | Lowest power the charger runs at (≈ 6 A single-phase); solar charging starts only when the surplus covers it |
+| Capacity | 40 kWh | Battery capacity — used to compute the energy needed and urgency |
 
 Use the **+ Add vehicle** button to add more EVs, and **✕** to remove one. Click **Save fleet** to persist the list.
 
-The optimizer decides each EV independently: if a vehicle is connected (charger switch ON or SOC reading present) and its SOC is below the target, it charges when conditions are met (cheap tariff, solar surplus, or overnight window). Multiple EVs can charge simultaneously.
+How each EV is decided (AUTO mode), in priority order:
+
+1. **Not plugged in / target reached** → pause
+2. **Urgent** — departure is close and the remaining time barely covers the charge → charge
+3. **Planned slot** — the energy needed to reach the target is placed on the **cheapest 15-minute slots before departure**; solar that the battery plan would export counts at the sell price, so sunny hours are used when the car is home. If the prices up to departure are not published yet (before ~13:00 for tomorrow morning), it waits for them
+4. **Solar surplus** (computed without the car's own consumption) ≥ the charger's minimum power → charge; keeps charging while the surplus covers half of it
+5. Otherwise pause (the old 21:00 → departure window is only used when no plan is possible)
+
+Each start/stop is kept for at least 5 minutes, the charger switch is only commanded when it must change, and the home battery is held (not discharged) while a car charges from the grid. The reason for each decision is shown on the vehicle card and in the `reason` attribute of `sensor.ha_ems_ev_<name>_decision`.
 
 **Migration from < 0.5.5:** if you had a single EV configured, it is automatically converted to a one-entry fleet on the first boot after the upgrade.
 
