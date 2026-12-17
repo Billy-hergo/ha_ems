@@ -229,7 +229,7 @@ Solar forecasts are fetched from [Forecast.Solar](https://forecast.solar) (free 
 | Expensive threshold | 0.25 €/kWh | Effective consumption price above which battery discharge is triggered |
 | Cheap hysteresis | 0.01 €/kWh | Dead-band above cheap threshold before stopping cheap-mode charging (avoids oscillation) |
 | Expensive hysteresis | 0.01 €/kWh | Dead-band below expensive threshold before stopping discharge (avoids oscillation) |
-| Look-ahead slots | 4 | Number of cheapest remaining EPEX slots per day to charge in, even if price is above cheap threshold (fallback rules only) |
+| Look-ahead slots | 4 | Number of cheapest 15-minute EPEX slots of the next 24 h to grid-charge in, even if the price is above the cheap threshold (CHEAP mode, and AUTO fallback rules). Chosen once when a new day of prices is published, then kept |
 | Update interval | 60 s | How often the optimizer runs |
 | **Consumption a** | 1.0 | EPEX multiplier for the price you pay when buying from the grid |
 | **Consumption b** | 0.0 €/kWh | Fixed offset for the price you pay (grid fees, taxes, margin) |
@@ -299,9 +299,14 @@ Maximises self-consumption, ignores tariff:
 
 ### CHEAP
 
-Only acts on tariff:
-- Effective buy price ≤ cheap threshold → charge battery and all connected EVs from grid
+Grid-charges in the cheapest slots, self-consumption the rest of the time:
+- Effective buy price ≤ cheap threshold, or one of the *N* cheapest slots of the next 24 h (*N* = Look-ahead slots) → charge battery and all connected EVs from grid. The *N* slots are chosen once, when tomorrow's prices are published (~13:00), and do not drift as the day goes by
+- EV urgent before departure → charge the EV, battery idle
+- Solar surplus → charge battery (and EVs on surplus)
+- House load above solar → discharge battery, except in a slot as cheap as the charging slots (the battery holds its charge there)
 - Otherwise → idle
+
+The 24h plan table is applied only in AUTO; in the other modes the dashboard shows a notice above it.
 
 ### MANUAL
 

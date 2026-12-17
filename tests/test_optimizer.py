@@ -204,3 +204,115 @@ def test_ev_load_removed_only_if_house_sensor_includes_it():
     evs = [_ev(power_w=3000)]
     assert ev_load_w(evs, house_w=3500) == 3000      # house includes the car
     assert ev_load_w(evs, house_w=400) == 0.0        # house sensor excludes it
+
+
+# ── CHEAP mode: N cheapest slots of the next 24 h, then self-consumption ─────
+
+from datetime import timedelta, timezone  # noqa: E402
+
+DAY = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
+
+
+def _day_prices(fn, day=DAY):
+    """96 quarter-hour EPEX slots of one UTC day; fn(index) -> price."""
+    return [{"start": (day + timedelta(minutes=15 * i)).isoformat(),
+             "end": (day + timedelta(minutes=15 * (i + 1))).isoformat(),
+             "price_eur_kwh": fn(i)} for i in range(96)]
+
+
+def _night_dip(i):
+    # Falls to a minimum at 04:00, rises slowly until 07:00, flat day, and an
+    # evening dip — the shape where "N cheapest of what remains" drifts.
+    if i < 16:
+        return round(0.20 - 0.002 * i, 4)
+    if i < 28:
+        return round(0.17 + 0.001 * (i - 16), 4)
+    if i < 84:
+        return 0.22
+    return round(0.20 - 0.001 * (i - 84), 4)
+
+
+def _cheap_snap(now, prices, tomorrow=(), **kw):
+    args = dict(mode="cheap", now=now, battery_soc_pct=50, tariff_eur_kwh=0.20,
+                cheap_lookahead_slots=4, epex_prices_today=prices,
+                epex_prices_tomorrow=list(tomorrow))
+    args.update(kw)
+    return EmsSnapshot(**args)
+
+
+def test_cheap_mode_charges_exactly_n_slots_over_a_day():
+    # Regression: re-ranking the remaining slots every cycle made the current
+    # slot "one of the 4 cheapest left" again and again — hours of grid
+    # charging (16 slots on a real December profile) instead of 4.
+    o = EmsOptimizer()
+    prices = _day_prices(_night_dip)
+    charged = []
+    for i in range(96):
+        now = DAY + timedelta(minutes=15 * i, seconds=30)
+        if o.decide(_cheap_snap(now, prices)).battery == opt.BAT_CHARGE:
+            charged.append(i)
+    assert len(charged) == 4, charged
+    assert all(14 <= i <= 18 for i in charged), charged
+
+
+def test_cheap_mode_looks_into_tomorrow():
+    # At 14:00 today is all expensive; tomorrow's night is cheap. The old rule
+    # only saw today and charged right away at 0.25.
+    o = EmsOptimizer()
+    today = _day_prices(lambda i: 0.25)
+    tomorrow = _day_prices(lambda i: 0.15 if 12 <= i < 16 else 0.25,
+                           day=DAY + timedelta(days=1))
+    d = o.decide(_cheap_snap(DAY + timedelta(hours=14), today, tomorrow))
+    assert d.battery != opt.BAT_CHARGE
+    d = o.decide(_cheap_snap(DAY + timedelta(days=1, hours=3, minutes=5), today, tomorrow))
+    assert d.battery == opt.BAT_CHARGE
+    assert "cheapest" in d.reason
+
+
+def test_cheap_mode_covers_home_load_outside_charging_slots():
+    d = _decide_cheap_at(12, house_power_w=800)
+    assert d.battery == opt.BAT_DISCHARGE
+    assert "covers home load" in d.reason
+
+
+def test_cheap_mode_stores_solar_surplus():
+    d = _decide_cheap_at(12, solar_power_w=3000, house_power_w=500)
+    assert d.battery == opt.BAT_CHARGE
+    assert "solar" in d.reason
+
+
+def test_cheap_mode_holds_in_a_slot_as_cheap_as_the_charging_ones():
+    # Five slots tie at the minimum; only four are chosen. The fifth must not
+    # spend the battery at the very price it is being refilled at.
+    prices = _day_prices(lambda i: 0.15 if 12 <= i <= 16 else 0.22)
+    o = EmsOptimizer()
+    o.decide(_cheap_snap(DAY + timedelta(minutes=5), prices))   # selection made at 00:05
+    d = o.decide(_cheap_snap(DAY + timedelta(hours=4, minutes=5), prices,
+                             house_power_w=800))
+    assert d.battery == opt.BAT_STANDBY
+    assert "hold" in d.reason
+
+
+def test_cheap_mode_does_not_discharge_below_min_soc():
+    d = _decide_cheap_at(12, house_power_w=800, battery_soc_pct=10, battery_min_soc=10)
+    assert d.battery == opt.BAT_IDLE
+    assert "minimum" in d.reason
+
+
+def _decide_cheap_at(hour, **kw):
+    prices = _day_prices(_night_dip)
+    return EmsOptimizer().decide(_cheap_snap(DAY + timedelta(hours=hour, minutes=5),
+                                             prices, **kw))
+
+
+def test_cheap_selection_survives_a_shorter_price_refresh():
+    o = EmsOptimizer()
+    today = _day_prices(lambda i: 0.25)
+    tomorrow = _day_prices(lambda i: 0.15 if 12 <= i < 16 else 0.25,
+                           day=DAY + timedelta(days=1))
+    o.decide(_cheap_snap(DAY + timedelta(hours=14), today, tomorrow))
+    # A refresh that only returns today's prices must not re-rank today.
+    d = o.decide(_cheap_snap(DAY + timedelta(hours=15), today))
+    assert d.battery != opt.BAT_CHARGE
+    d = o.decide(_cheap_snap(DAY + timedelta(days=1, hours=3, minutes=5), today, tomorrow))
+    assert d.battery == opt.BAT_CHARGE

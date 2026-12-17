@@ -559,6 +559,7 @@ async def run_optimizer():
         expensive_hysteresis=s.expensive_hysteresis,
         cheap_lookahead_slots=s.cheap_lookahead_slots,
         epex_prices_today=_epex_data.get("prices_today", []) if _epex_data else [],
+        epex_prices_tomorrow=_epex_data.get("prices_tomorrow", []) if _epex_data else [],
         mode=s.mode,
         now=datetime.now(),
         scheduled_battery=_sched_bat if s.mode == "auto" else None,
@@ -1079,6 +1080,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .ev-fields-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:.4rem}
   @media(max-width:600px){.ev-fields-grid{grid-template-columns:repeat(2,1fr)}}
   .no-epex{font-size:.82rem;color:var(--muted);text-align:center;padding:1.25rem 0;line-height:1.7}
+  .plan-note{font-size:.78rem;line-height:1.5;color:var(--text);padding:.5rem .75rem;margin-bottom:.6rem;border:1px solid var(--yellow);border-left-width:4px;border-radius:.5rem;background:rgba(245,158,11,.10)}
   .no-epex a{color:var(--accent);text-decoration:none;font-weight:500}
   .no-epex a:hover{text-decoration:underline}
 </style>
@@ -1445,6 +1447,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <!-- 24h optimized battery plan (from /api/forecast) -->
   <div class="section-title" style="margin-top:.75rem"><span data-i18n="battery_plan">24h battery plan</span> <span id="plan-status" style="font-size:.7rem;font-weight:400;color:var(--muted);text-transform:none;letter-spacing:0"></span></div>
   <div class="card">
+    <div id="plan-mode-note" class="plan-note" style="display:none"></div>
     <div id="plan-empty" class="no-epex" style="display:none">
       Aucun plan disponible &mdash; n&eacute;cessite les prix EPEX et la configuration panneaux/batterie.
     </div>
@@ -1525,6 +1528,11 @@ const I18N = {
         self_solar:'Solar self-use', imported:'Imported (kWh)', exported:'Exported (kWh)', cost:'Cost (€)', revenue:'Revenue (€)',
         fc_solar:'Forecast solar (kW)', fc_conso:'Forecast consumption (kW)',
         act_charge:'Charge', act_discharge:'Discharge', act_idle:'Idle', act_standby:'Hold',
+        plan_only_auto:'This plan is applied only in Auto mode.',
+        plan_mode_eco:'Eco mode is active: the battery stores solar surplus and covers the house, and never charges from the grid.',
+        plan_mode_cheap:'Cheap mode is active: the battery charges from the grid in the cheapest slots of the next 24 h (“Look-ahead slots” setting), otherwise it stores solar surplus and covers the house.',
+        plan_mode_manual:'Manual mode is active: the EMS does not follow this plan.',
+        plan_mode_off:'The EMS is off: nothing is applied.',
         updated:'updated', solar_fc_on:'solar forecast', solar_fc_off:'no solar forecast',
         hist_ok:'consumption history OK', hist_default:'default consumption', days:'days', fc_error:'consumption forecast error',
         calib_learn:'solar calibration learning…', calib_home:'home calibration', calib_cells:'cells learned', calib_today:'today',
@@ -1542,6 +1550,11 @@ const I18N = {
         self_solar:'Autoconso. solaire', imported:'Importé (kWh)', exported:'Exporté (kWh)', cost:'Coût (€)', revenue:'Revenu (€)',
         fc_solar:'Solaire prévu (kW)', fc_conso:'Conso prévue (kW)',
         act_charge:'Charge', act_discharge:'Décharge', act_idle:'Repos', act_standby:'Réserve',
+        plan_only_auto:'Ce plan n’est appliqué qu’en mode Auto.',
+        plan_mode_eco:'Mode Eco actif : la batterie stocke le surplus solaire et alimente la maison, sans jamais charger sur le réseau.',
+        plan_mode_cheap:'Mode Cheap actif : la batterie charge sur le réseau dans les créneaux les moins chers des prochaines 24 h (réglage « Look-ahead slots »), sinon elle stocke le surplus solaire et alimente la maison.',
+        plan_mode_manual:'Mode Manual actif : l’EMS ne suit pas ce plan.',
+        plan_mode_off:'EMS arrêté : rien n’est appliqué.',
         updated:'màj', solar_fc_on:'prévision solaire', solar_fc_off:'sans prévision solaire',
         hist_ok:'historique conso OK', hist_default:'conso par défaut', days:'jours', fc_error:'erreur prévision conso',
         calib_learn:'calibration solaire en apprentissage…', calib_home:'calibration maison', calib_cells:'cellules apprises', calib_today:'aujourd\\'hui',
@@ -1601,8 +1614,18 @@ async function refresh() {
     document.getElementById("reason").textContent  = d.reason || "--";
     document.getElementById("updated").textContent = "Updated: "+(d.updated_at||"--");
     document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b.dataset.mode===d.mode));
+    renderPlanModeNote(d.mode);
     updateFlow(d);
   } catch(e) { console.error(e); }
+}
+
+// The 24h plan drives the battery only in Auto mode: say so in other modes.
+function renderPlanModeNote(mode) {
+  const el = document.getElementById('plan-mode-note');
+  if (!el) return;
+  if (!mode || mode === 'auto') { el.style.display = 'none'; return; }
+  el.textContent = '⚠ ' + t('plan_only_auto') + ' ' + t('plan_mode_' + mode);
+  el.style.display = '';
 }
 
 function updateFlow(d) {

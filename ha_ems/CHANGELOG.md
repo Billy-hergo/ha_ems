@@ -2,6 +2,24 @@
 
 ## 0.7.2
 
+### Changed
+- **Mode Cheap revu** : les *N* créneaux les moins chers (réglage « Look-ahead
+  slots ») sont choisis **une seule fois sur les 24 h à venir**, prix de demain
+  compris, au moment où ils sont publiés (~13 h), puis ne bougent plus. Avant,
+  la règle « les N moins chers parmi ceux qui restent aujourd'hui » était
+  recalculée à chaque cycle : en fin de nuit, le créneau courant redevenait
+  toujours l'un des moins chers restants, et la batterie chargeait pendant des
+  heures (16 créneaux au lieu de 4 sur un profil de décembre réel).
+- En dehors de ces créneaux, le mode Cheap fait de l'**autoconsommation** :
+  surplus solaire → batterie, batterie → maison. Il garde la charge
+  (« Réserve ») dans un créneau aussi bon marché que ceux de recharge. Avant,
+  il laissait la batterie au repos et ne la déchargeait jamais.
+
+### Added
+- **Avertissement au-dessus du plan 24 h** hors mode Auto : le plan n'est
+  appliqué qu'en Auto, et le bandeau rappelle ce que fait le mode actif (Eco,
+  Cheap, Manual, Off).
+
 ### Fixed
 - **Micro-charge réseau étiquetée « solaire »** : la nuit, le plan pouvait
   prévoir une toute petite charge depuis le réseau (≈ 0,2 kW, quelques dizaines

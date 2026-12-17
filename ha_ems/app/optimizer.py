@@ -9,8 +9,9 @@ Three optimizer improvements:
   1. Hysteresis: avoid oscillating near cheap/expensive thresholds by requiring
      the price to cross the threshold plus a configurable dead-band before
      switching state.
-  2. EPEX look-ahead: charge during the N cheapest remaining slots today even if
-     the price is above the static cheap_threshold.
+  2. EPEX look-ahead: charge during the N cheapest slots of the next 24 h
+     (chosen once per day of prices) even if the price is above the static
+     cheap_threshold.
   3. EV urgency: if departure is imminent and the SOC gap cannot be covered
      before then, charge regardless of tariff or solar conditions.
 """
@@ -88,6 +89,7 @@ class EmsSnapshot:
     expensive_hysteresis: float = 0.01
     cheap_lookahead_slots: int = 4
     epex_prices_today: list = field(default_factory=list)
+    epex_prices_tomorrow: list = field(default_factory=list)
     mode: str = MODE_AUTO
     now: datetime = field(default_factory=datetime.now)
     scheduled_battery: Optional[str] = None  # from 24h planner
@@ -118,6 +120,11 @@ class EmsOptimizer:
         self._bat_expensive_active: bool = False
         # EV name -> (decision, since, reason): for the minimum dwell time
         self._ev_last: dict = {}
+        # Cheapest-slot selection, kept until a new day of prices is known
+        self._cheap_horizon: Optional[datetime] = None
+        self._cheap_n: int = 0
+        self._cheap_sel: set = set()
+        self._cheap_cutoff: Optional[float] = None
 
     # ── Public entry point ────────────────────────────────────────────────────
 
@@ -133,7 +140,7 @@ class EmsOptimizer:
         elif snap.mode == MODE_ECO:
             self._decide_eco(snap, surplus, result)
         elif snap.mode == MODE_CHEAP:
-            self._decide_cheap(snap, result)
+            self._decide_cheap(snap, surplus, result)
 
         _LOGGER.debug(
             "EMS decision: battery=%s evs=%s surplus=%.0fW reason=%s",
@@ -172,36 +179,62 @@ class EmsOptimizer:
 
     # ── EPEX look-ahead ───────────────────────────────────────────────────────
 
+    def _cheap_selection(self, snap: EmsSnapshot):
+        """Return (current slot, chosen slot starts, cutoff price).
+
+        The N cheapest slots (N = cheap_lookahead_slots) of the next 24 h are
+        chosen once, when a new day of prices becomes known (EPEX publishes
+        tomorrow's around 13:00), and then kept. Re-ranking "the N cheapest of
+        what remains today" every cycle drifts: as the day runs out, the
+        current slot is almost always among the cheapest left, and the battery
+        ends up charging for hours instead of N slots.
+
+        Slots are (start, end, raw EPEX price) in UTC; (None, set(), None)
+        without usable prices.
+        """
+        n = int(snap.cheap_lookahead_slots or 0)
+        slots = []
+        for p in list(snap.epex_prices_today or []) + list(snap.epex_prices_tomorrow or []):
+            try:
+                start = datetime.fromisoformat(p["start"].replace("Z", "+00:00"))
+                end = datetime.fromisoformat(p["end"].replace("Z", "+00:00"))
+                if start.tzinfo is None:
+                    start = start.replace(tzinfo=timezone.utc)
+                if end.tzinfo is None:
+                    end = end.replace(tzinfo=timezone.utc)
+                slots.append((start, end, float(p["price_eur_kwh"])))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+        if not slots or n <= 0:
+            return None, set(), None
+        # A naive `now` is local time (as everywhere in the add-on).
+        now = snap.now.astimezone(timezone.utc)
+        # Re-choose only when the known prices reach further (or N changed):
+        # a refresh that briefly returns fewer prices must not re-rank.
+        last_end = max(s[1] for s in slots)
+        if (self._cheap_horizon is None or last_end > self._cheap_horizon
+                or n != self._cheap_n):
+            horizon = now + timedelta(hours=24)
+            window = [s for s in slots if s[1] > now and s[0] < horizon]
+            chosen = sorted(window, key=lambda s: (s[2], s[0]))[:n]
+            self._cheap_horizon = last_end
+            self._cheap_n = n
+            self._cheap_sel = {s[0] for s in chosen}
+            self._cheap_cutoff = max((s[2] for s in chosen), default=None)
+        current = next((s for s in slots if s[0] <= now < s[1]), None)
+        return current, self._cheap_sel, self._cheap_cutoff
+
     def _current_slot_is_optimal(self, snap: EmsSnapshot) -> bool:
-        """
-        True if the current EPEX slot is among the N cheapest remaining today,
-        where N = snap.cheap_lookahead_slots.
-        Falls back to False if EPEX data is unavailable.
-        """
-        prices = snap.epex_prices_today
-        if not prices or snap.cheap_lookahead_slots <= 0:
-            return False
-        try:
-            now_utc = datetime.now(timezone.utc)
-            remaining = [
-                p for p in prices
-                if datetime.fromisoformat(p["end"].replace("Z", "+00:00")) > now_utc
-            ]
-            if not remaining:
-                return False
-            current = [
-                p for p in remaining
-                if datetime.fromisoformat(p["start"].replace("Z", "+00:00")) <= now_utc
-            ]
-            if not current:
-                return False
-            current_price = current[0]["price_eur_kwh"]
-            n = snap.cheap_lookahead_slots
-            sorted_prices = sorted(remaining, key=lambda p: p["price_eur_kwh"])
-            cutoff = sorted_prices[min(n - 1, len(sorted_prices) - 1)]["price_eur_kwh"]
-            return current_price <= cutoff
-        except Exception:
-            return False
+        """True if the current slot is one of the chosen cheapest slots."""
+        current, chosen, _ = self._cheap_selection(snap)
+        return current is not None and current[0] in chosen
+
+    def _as_cheap_as_charging(self, snap: EmsSnapshot) -> bool:
+        """True if the current slot costs no more than the chosen charging
+        slots: spending stored energy now would only buy it back at the same
+        price, minus the round-trip losses."""
+        current, _, cutoff = self._cheap_selection(snap)
+        return current is not None and cutoff is not None and current[2] <= cutoff
 
     # ── EV urgency ────────────────────────────────────────────────────────────
 
@@ -375,16 +408,29 @@ class EmsOptimizer:
         result.ev_decisions = self._decide_evs(snap, surplus_w)
         result.reason = "ECO: balanced"
 
-    def _decide_cheap(self, snap, result):
+    def _decide_cheap(self, snap, surplus_w, result):
+        """Grid-charge in the cheapest slots, self-consumption the rest of the time.
+
+        The battery charges from the grid when the tariff is under the cheap
+        threshold or in one of the N cheapest slots of the next 24 h. Otherwise
+        it stores solar surplus and covers the house load — except in slots
+        as cheap as the charging ones, where it holds its charge (spending it
+        there would only buy it back at the same price, minus the losses).
+        The house deficit (load − solar, not the grid meter) drives discharge,
+        so covering the load does not switch the battery off again.
+        """
         is_cheap   = self._update_cheap_state(snap)
         is_optimal = self._current_slot_is_optimal(snap)
         tariff = snap.tariff_eur_kwh
+        lbl = f"{tariff:.3f}" if tariff is not None else "unknown"
+        soc = snap.battery_soc_pct
+        deficit_w = -surplus_w
         urgent = [ev for ev in snap.evs
                   if isinstance(ev, EvSnapshot) and self._ev_urgent(ev, snap.now)]
 
-        if (is_cheap or is_optimal) and snap.battery_soc_pct < snap.battery_max_soc:
-            label = (f"look-ahead slot ({tariff:.3f})" if (is_optimal and not is_cheap)
-                     else f"tariff {tariff:.3f}")
+        if (is_cheap or is_optimal) and soc < snap.battery_max_soc:
+            label = (f"cheapest-slot ({lbl})" if (is_optimal and not is_cheap)
+                     else f"tariff {lbl}")
             result.battery = BAT_CHARGE
             result.ev_decisions = self._decide_evs(snap, grid_ok=True)
             result.reason = f"CHEAP: {label} — charging"
@@ -392,11 +438,27 @@ class EmsOptimizer:
             result.battery = BAT_IDLE
             result.ev_decisions = self._decide_evs(snap, urgent_set=urgent)
             result.reason = f"CHEAP: EV urgent — {', '.join(ev.name for ev in urgent)}"
+        elif surplus_w > 200 and soc < snap.battery_max_soc:
+            result.battery = BAT_CHARGE
+            result.ev_decisions = self._decide_evs(snap, surplus_w)
+            result.reason = f"CHEAP: solar surplus {surplus_w:.0f}W"
+        elif deficit_w > 200 and soc > snap.battery_min_soc:
+            result.ev_decisions = self._all_evs_pause(snap)
+            if self._as_cheap_as_charging(snap):
+                result.battery = BAT_STANDBY
+                result.reason = f"CHEAP: tariff {lbl} as low as the charging slots — hold battery"
+            else:
+                result.battery = BAT_DISCHARGE
+                result.reason = f"CHEAP: battery covers home load (tariff {lbl})"
         else:
             result.battery = BAT_IDLE
-            result.ev_decisions = self._all_evs_pause(snap)
-            lbl = f"{tariff:.3f}" if tariff is not None else "unknown"
-            result.reason = f"CHEAP: tariff {lbl} above threshold"
+            result.ev_decisions = self._decide_evs(snap, surplus_w)
+            if deficit_w > 200:
+                result.reason = "CHEAP: battery at minimum SOC"
+            elif surplus_w > 200:
+                result.reason = "CHEAP: battery full"
+            else:
+                result.reason = "CHEAP: balanced"
 
     # ── EV decision helper ────────────────────────────────────────────────────
 
