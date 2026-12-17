@@ -26,17 +26,18 @@
   stocké, et une charge *solaire* prévue ne force jamais une charge réseau si un
   nuage passe.
 
-- **Prévision de consommation fiable dès le premier jour** :
+- **Prévision de consommation : saisons et habitudes** :
   - au démarrage (et quand on change le capteur de consommation maison),
-    l'add-on **importe l'historique du recorder Home Assistant** (≈ 10 jours par
-    défaut) au lieu de repartir de zéro ;
-  - chaque heure combine « même heure, même jour de la semaine » et « même
-    heure, tous les jours » (le jour de la semaine pèse plus à mesure que les
-    semaines s'accumulent) ; avant, une heure jamais vue tombait à 500 W ;
-  - **médiane** des moyennes journalières : une journée inhabituelle ne fausse
-    plus la prévision ;
-  - historique conservé **4 semaines** (au lieu de 7 jours), compacté en une
-    moyenne par heure (fichier ~10× plus petit) ;
+    l'add-on **importe jusqu'à 13 mois de statistiques long terme** de Home
+    Assistant (moyennes horaires conservées à vie par le recorder), complétées
+    par l'historique détaillé des 10 derniers jours ;
+  - chaque jour passé « vote » pour la prévision avec un poids selon sa
+    ressemblance au jour prévu : **récence**, **même jour de la semaine**
+    (habitudes), **type de jour** (semaine / samedi / dimanche ou **jour
+    férié** — BE, FR, NL, DE) et, à partir d'un an, **même période de l'année**
+    (saison : chauffage, pompe à chaleur, éclairage) ;
+  - **médiane pondérée** : une journée inhabituelle ne fausse pas la prévision ;
+  - historique conservé **13 mois**, compacté en une moyenne par heure ;
   - le forfait 500 W ne sert plus que s'il n'existe **aucun** historique.
 
 ### Added

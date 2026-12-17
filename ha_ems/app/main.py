@@ -47,7 +47,8 @@ _schedule_built_at: Optional[str] = None
 # space calls ~2 h apart to stay well within the quota while still adapting
 # to rapidly changing weather.
 SOLAR_REFRESH_INTERVAL = timedelta(hours=2)
-_consumption_history: ConsumptionHistory = ConsumptionHistory()
+_consumption_history: ConsumptionHistory = ConsumptionHistory(
+    country=(_settings.epex_zone or "BE")[:2].upper())
 _solar_calib: SolarCalibration = SolarCalibration()
 _energy_logger: EnergyLogger = EnergyLogger()
 _meter_last: dict = {}   # role -> last cumulative kWh reading (for meter deltas)
@@ -222,36 +223,51 @@ async def rebuild_schedule() -> None:
         _LOGGER.error("Schedule build error: %s", exc)
 
 
-async def backfill_consumption(days: int = 28) -> None:
+async def backfill_consumption(days: int = 400) -> None:
     """Import past house consumption from HA's recorder.
 
-    Without this the forecast starts from scratch at every install and falls
-    back to a flat default. HA keeps ~10 days of state history by default, so
-    the forecast is useful from the first run. Fetched one day at a time to
-    keep each response small; hours already recorded live are skipped.
+    1. Long-term statistics (hourly means, kept forever by HA for sensors with
+       a state_class): up to ~13 months, so the forecast knows last year's
+       season and public holidays from the very first run.
+    2. Short-term state history (~10 days by default) for sensors without
+       statistics, or hours the statistics do not cover yet.
+    Hours already recorded live are never overwritten.
     """
     sensor = _settings.house_power_sensor
     if not sensor:
         return
-    now = datetime.now()
-    imported = 0
+    now = datetime.now().astimezone()
+    from_stats = 0
+    t = now - timedelta(days=days)
+    while t < now:                      # 90-day chunks keep responses small
+        t_end = min(t + timedelta(days=90), now)
+        for hour_utc, watts in await ha_client.get_hourly_statistics(sensor, t, t_end):
+            local = hour_utc.astimezone().replace(tzinfo=None)
+            if _consumption_history.record_hour_mean(local, watts):
+                from_stats += 1
+        t = t_end
+
+    from_states = 0
     unit_factor = 1.0
-    for d in range(days, 0, -1):
+    for d in range(10, 0, -1):
         start = (now - timedelta(days=d)).replace(minute=0, second=0, microsecond=0)
         end = min(start + timedelta(days=1), now)
-        states = await ha_client.get_history(sensor, start.astimezone(), end.astimezone())
+        states = await ha_client.get_history(sensor, start, end)
         if not states:
             continue
         uom = ((states[0].get("attributes") or {}).get("unit_of_measurement") or "")
         if uom:
             unit_factor = 1000.0 if uom == "kW" else 1.0
-        for hour, watts in hourly_means_from_history(states, end, unit_factor).items():
+        for hour, watts in hourly_means_from_history(
+                states, end.replace(tzinfo=None), unit_factor).items():
             if _consumption_history.record_hour_mean(hour, watts):
-                imported += 1
-    if imported:
+                from_states += 1
+    if from_stats or from_states:
         _consumption_history.save()
-    _LOGGER.info("Consumption history: imported %d hours from HA recorder (%d days on record)",
-                 imported, _consumption_history.days_recorded)
+    _LOGGER.info(
+        "Consumption history: imported %d h from long-term statistics, %d h from "
+        "state history (%d days on record)",
+        from_stats, from_states, _consumption_history.days_recorded)
 
 
 async def schedule_loop():

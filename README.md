@@ -253,7 +253,13 @@ Rule priority order, evaluated each cycle:
 
 The plan is rebuilt every 15 minutes from the real battery SOC (receding horizon, so forecast errors are corrected at each slot). It covers the next 24 h in 15-minute slots, up to the last known EPEX price.
 
-The home-load forecast comes from your own history: at start-up (and whenever the house power sensor changes) the add-on imports the past consumption from Home Assistant's recorder (≈ 10 days by default), then keeps 4 weeks of hourly means. Each hour blends the median of the same weekday and the median of all days at that hour, so routines are learned without one unusual day skewing the forecast. A flat 500 W is used only when no history exists at all.
+The home-load forecast comes from your own history. At start-up (and whenever the house power sensor changes) the add-on imports up to 13 months of Home Assistant **long-term statistics** (hourly means the recorder keeps forever for sensors with a `state_class`), plus the last 10 days of detailed history. Each past day then votes for the forecast of the same hour, weighted by how similar it is to the day being forecast:
+
+- **recency** — last week matters more than last month;
+- **habits** — same weekday first, then the same kind of day (workday / Saturday / Sunday or **public holiday**, for BE, FR, NL and DE);
+- **season** — from one year back, days at the same time of year (heating, heat pump, lighting).
+
+The forecast is the weighted **median** of those votes, so one unusual day does not skew it. A flat 500 W is used only when no history exists at all.
 
 For every slot the optimizer knows the forecast home load, the (house-calibrated) solar forecast and the effective buy/sell prices (`a × EPEX + b`). **Dynamic programming** over the stored energy finds the battery trajectory with the lowest total grid cost, where:
 

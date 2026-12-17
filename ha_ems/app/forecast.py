@@ -6,8 +6,9 @@ Solar forecast: Forecast.Solar API (free, no API key required).
   dec = panel tilt 0-90° (0=horizontal, 90=vertical)
   az  = azimuth -180..180 from south (0=south, -90=east, 90=west)
 
-Consumption history: rolling 4-week buffer (bootstrapped from HA's recorder),
-forecast per hour from weekday + all-days medians.
+Consumption history: rolling ~13-month buffer (bootstrapped from HA's
+long-term statistics), forecast per hour as a similarity-weighted median over
+past days: recency, weekday habits, workday/weekend/holiday, and season.
 """
 from __future__ import annotations
 
@@ -16,12 +17,13 @@ import logging
 import math
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 _LOGGER = logging.getLogger(__name__)
 FORECAST_SOLAR_BASE = "https://api.forecast.solar/estimate"
 CONSUMPTION_PATH = "/data/consumption_history.json"
 DEFAULT_CONSUMPTION_W = 500.0   # used only when there is no history at all
+HISTORY_DAYS = 400              # > 1 year, so last year's season is known
 SOLAR_CALIB_PATH = "/data/solar_calibration.json"
 CALIB_ALPHA = 0.15        # EMA learning rate (slow, robust to noisy days)
 CALIB_MIN_FC_W = 100      # ignore hours where the forecast is essentially night
@@ -120,13 +122,16 @@ async def fetch_solar_forecast(
 
 class ConsumptionHistory:
     """
-    Rolling buffer (4 weeks) of house consumption readings, keyed by
-    hour-of-week. Finished hours are compacted to their mean on save.
+    Rolling buffer (~13 months) of house consumption, keyed by hour-of-week.
+    Finished hours are compacted to their mean on save, so a full year is
+    ~9 000 entries. Bootstrapped from HA's long-term statistics.
     """
 
-    def __init__(self, max_days: int = 28, path: str = CONSUMPTION_PATH):
+    def __init__(self, max_days: int = HISTORY_DAYS, path: str = CONSUMPTION_PATH,
+                 country: str = "BE"):
         self._max_days = max_days
         self._path = path
+        self.country = country            # for public holidays
         # hour_of_week (0..167) -> list[(epoch_float, watts)]
         self._data: dict[int, list] = defaultdict(list)
         self._load()
@@ -152,7 +157,7 @@ class ConsumptionHistory:
         """Replace the raw samples of each finished hour by their mean.
 
         The forecast only uses per-hour means, so this is lossless for it and
-        keeps 4 weeks of history at ~4 700 entries instead of ~40 000.
+        keeps a year of history at ~9 000 entries instead of ~500 000.
         """
         cur_hour = (now or datetime.now()).replace(minute=0, second=0, microsecond=0).timestamp()
         for key, entries in self._data.items():
@@ -226,35 +231,34 @@ class ConsumptionHistory:
         """
         Return {hour_key: watts} for the next 24 hours.
 
-        For each hour, blends two robust estimates (medians of per-day means,
-        so one unusual day does not dominate):
-          * the same hour on the same weekday (captures weekly routines);
-          * the same hour on every day (much more data).
-        The weekday estimate gains weight as more weeks are recorded.
+        Every past day observed at the same hour of day "votes" for the
+        forecast with a weight that reflects how similar that day is to the
+        target day (see `_similarity`): recent days, the same weekday (habits),
+        the same kind of day (workday / Saturday / Sunday-or-holiday) and, from
+        one year back, the same time of year (season). The forecast is the
+        weighted **median** of those votes, so one unusual day never dominates.
+
         Hours never observed use the median of all observed hours;
         DEFAULT_CONSUMPTION_W is used only when there is no history at all.
         """
-        by_hour: dict = {}
+        by_hour: dict = defaultdict(list)   # hour of day -> [(date, mean W)]
         all_means: list = []
         for key in range(168):
-            means = [m for _, m in self._daily_means(key)]
-            if means:
-                by_hour.setdefault(key % 24, []).extend(means)
-                all_means.extend(means)
+            for d, m in self._daily_means(key):
+                by_hour[key % 24].append((d, m))
+                all_means.append(m)
         overall = _median(all_means) if all_means else DEFAULT_CONSUMPTION_W
 
         result = {}
         for h in range(24):
             future = now + timedelta(hours=h)
-            same_day = [m for _, m in self._daily_means(future.weekday() * 24 + future.hour)]
-            any_day = by_hour.get(future.hour, [])
-            if not any_day:
+            obs = by_hour.get(future.hour)
+            if not obs:
                 est = overall
-            elif not same_day:
-                est = _median(any_day)
             else:
-                w = len(same_day) / (len(same_day) + 2.0)
-                est = w * _median(same_day) + (1 - w) * _median(any_day)
+                target = future.date()
+                est = _weighted_median(
+                    [(m, _similarity(d, target, self.country)) for d, m in obs])
             result[future.strftime("%Y-%m-%dT%H:00")] = round(est, 1)
         return result
 
@@ -268,6 +272,95 @@ class ConsumptionHistory:
     def has_enough_data(self) -> bool:
         """True once at least one full day of readings is available."""
         return len({k % 24 for k, v in self._data.items() if v}) >= 24
+
+
+# ── Similarity between a past day and the day being forecast ────────────────
+
+RECENCY_DAYS = 21        # e-folding time of the recency weight
+SEASON_WIDTH_DAYS = 20   # how close in the year a past-year day must be
+SEASON_WEIGHT = 0.7      # last year's same season vs. a day from yesterday
+SEASON_MIN_AGE = 180     # only older days vote through the season term
+_TYPE_WEIGHT = {"same_weekday": 1.0, "same_kind": 0.15, "other": 0.05}
+
+
+def day_kind(d: date, country: str = "BE") -> str:
+    """'workday', 'saturday' or 'sunday' (Sundays and public holidays)."""
+    if d.weekday() == 6 or d in public_holidays(d.year, country):
+        return "sunday"
+    if d.weekday() == 5:
+        return "saturday"
+    return "workday"
+
+
+def _similarity(past: date, target: date, country: str = "BE") -> float:
+    age = abs((target - past).days)
+    w_time = math.exp(-age / RECENCY_DAYS)
+    if age >= SEASON_MIN_AGE:
+        doy = abs(past.timetuple().tm_yday - target.timetuple().tm_yday)
+        doy = min(doy, 365 - doy)
+        w_time += SEASON_WEIGHT * math.exp(-(doy / SEASON_WIDTH_DAYS) ** 2)
+    w_time = max(w_time, 1e-4)   # an old day still counts if it is all we have
+    k_past, k_target = day_kind(past, country), day_kind(target, country)
+    if k_past == k_target and (k_past == "sunday" or past.weekday() == target.weekday()):
+        w_type = _TYPE_WEIGHT["same_weekday"]
+    elif k_past == k_target:
+        w_type = _TYPE_WEIGHT["same_kind"]
+    else:
+        w_type = _TYPE_WEIGHT["other"]
+    return w_time * w_type
+
+
+def _weighted_median(pairs: list) -> float:
+    pairs = sorted(p for p in pairs if p[1] > 0)
+    if not pairs:
+        return DEFAULT_CONSUMPTION_W
+    half = sum(w for _, w in pairs) / 2.0
+    acc = 0.0
+    for v, w in pairs:
+        acc += w
+        if acc >= half:
+            return v
+    return pairs[-1][0]
+
+
+def _easter(year: int) -> date:
+    """Gregorian Easter Sunday (anonymous algorithm)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+_HOLIDAY_CACHE: dict = {}
+
+
+def public_holidays(year: int, country: str = "BE") -> set:
+    """National public holidays (days off for most households)."""
+    key = (year, country)
+    if key in _HOLIDAY_CACHE:
+        return _HOLIDAY_CACHE[key]
+    e = _easter(year)
+    easter_mon, ascension, whit_mon = (e + timedelta(days=1), e + timedelta(days=39),
+                                       e + timedelta(days=50))
+    fixed = {
+        "BE": [(1, 1), (5, 1), (7, 21), (8, 15), (11, 1), (11, 11), (12, 25)],
+        "FR": [(1, 1), (5, 1), (5, 8), (7, 14), (8, 15), (11, 1), (11, 11), (12, 25)],
+        "NL": [(1, 1), (4, 27), (12, 25), (12, 26)],
+        "DE": [(1, 1), (5, 1), (10, 3), (12, 25), (12, 26)],
+    }.get(country, [(1, 1), (5, 1), (12, 25), (12, 26)])
+    days = {date(year, mth, dd) for mth, dd in fixed}
+    days |= {easter_mon, ascension, whit_mon}
+    if country == "DE":
+        days.add(e - timedelta(days=2))          # Good Friday
+    _HOLIDAY_CACHE[key] = days
+    return days
 
 
 def _median(values: list) -> float:

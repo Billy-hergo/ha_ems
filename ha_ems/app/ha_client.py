@@ -7,8 +7,11 @@ Inside a HA add-on, the Supervisor injects:
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
@@ -134,3 +137,65 @@ async def get_history(entity_id: str, start, end) -> list:
     except Exception as exc:
         _LOGGER.error("get_history %s error: %s", entity_id, exc)
         return []
+
+
+HA_WS = "ws://supervisor/core/websocket"
+
+
+async def get_hourly_statistics(statistic_id: str, start, end) -> list:
+    """Hourly mean statistics (long-term, kept forever by HA's recorder).
+
+    Only available over the WebSocket API. Values are converted to W by HA.
+    Returns [(hour_start: aware datetime, mean_w: float)], or [] when the
+    sensor has no statistics (no state_class) or HA cannot be reached.
+    """
+    if not statistic_id:
+        return []
+    try:
+        import websockets   # imported lazily: only needed for this call
+    except ImportError:
+        _LOGGER.warning("websockets not installed — long-term statistics unavailable")
+        return []
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    try:
+        async with websockets.connect(HA_WS, max_size=None, open_timeout=10) as ws:
+            await ws.recv()                                  # auth_required
+            await ws.send(json.dumps({"type": "auth", "access_token": token}))
+            if json.loads(await ws.recv()).get("type") != "auth_ok":
+                _LOGGER.warning("statistics: websocket auth failed")
+                return []
+            await ws.send(json.dumps({
+                "id": 1,
+                "type": "recorder/statistics_during_period",
+                "start_time": start.isoformat(),
+                "end_time": end.isoformat(),
+                "statistic_ids": [statistic_id],
+                "period": "hour",
+                "types": ["mean"],
+                "units": {"power": "W"},
+            }))
+            while True:
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+                if msg.get("id") == 1:
+                    break
+        if not msg.get("success"):
+            _LOGGER.warning("statistics %s: %s", statistic_id, msg.get("error"))
+            return []
+        rows = (msg.get("result") or {}).get(statistic_id, [])
+    except Exception as exc:
+        _LOGGER.error("statistics %s error: %s", statistic_id, exc)
+        return []
+    out = []
+    for r in rows:
+        mean, st = r.get("mean"), r.get("start")
+        if mean is None or st is None:
+            continue
+        try:
+            if isinstance(st, (int, float)):        # ms epoch (HA ≥ 2023.3)
+                t = datetime.fromtimestamp(st / 1000.0, tz=timezone.utc)
+            else:
+                t = datetime.fromisoformat(str(st).replace("Z", "+00:00"))
+            out.append((t, float(mean)))
+        except (ValueError, TypeError):
+            continue
+    return out

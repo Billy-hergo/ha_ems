@@ -81,7 +81,7 @@ def test_weekday_pattern_gains_weight(tmp_path):
             h.record(MON.replace(hour=10) + timedelta(days=7 * week + d), w)
     next_mon = (MON + timedelta(days=21)).replace(hour=10)
     v = h.forecast_next_24h(next_mon)[next_mon.strftime("%Y-%m-%dT10:00")]
-    assert 1200 < v < 2000                     # pulled towards the Monday routine
+    assert v == 2000.0                         # the Monday routine is learned
 
 
 def test_compaction_keeps_forecast(tmp_path):
@@ -114,3 +114,40 @@ def test_hourly_means_are_time_weighted():
     assert means[datetime(2026, 6, 15, 10)] == 1500.0     # 45 min @1 kW + 15 min @3 kW
     assert datetime(2026, 6, 15, 11) not in means          # only 10 min of valid data
     assert datetime(2026, 6, 15, 12) not in means          # current hour is incomplete
+
+
+from datetime import date
+
+from forecast import day_kind, public_holidays
+
+
+def test_belgian_holidays():
+    hol = public_holidays(2026, "BE")
+    assert date(2026, 4, 6) in hol      # Easter Monday
+    assert date(2026, 5, 14) in hol     # Ascension
+    assert date(2026, 7, 21) in hol     # national day
+    assert day_kind(date(2026, 5, 14)) == "sunday"
+    assert day_kind(date(2026, 5, 16)) == "saturday"
+    assert day_kind(date(2026, 5, 13)) == "workday"
+
+
+def test_public_holiday_forecast_like_a_sunday(tmp_path):
+    h = ConsumptionHistory(path=str(tmp_path / "c.json"))
+    d0 = datetime(2026, 4, 13, 12, 0)                    # Monday
+    for d in range(28):
+        day = d0 + timedelta(days=d)
+        h.record(day, 1200 if day.weekday() == 6 else 300)   # family lunch on Sundays
+    ascension = datetime(2026, 5, 14, 12, 0)             # a Thursday, public holiday
+    assert h.forecast_next_24h(ascension)["2026-05-14T12:00"] == 1200.0
+    normal_thu = datetime(2026, 5, 21, 12, 0)
+    assert h.forecast_next_24h(normal_thu)["2026-05-21T12:00"] == 300.0
+
+
+def test_last_year_same_season_beats_older_recent_data(tmp_path):
+    h = ConsumptionHistory(path=str(tmp_path / "c.json"))
+    for d in range(30):                                  # last December: heat pump
+        h.record(datetime(2025, 11, 25, 7, 0) + timedelta(days=d), 1500)
+    for d in range(30):                                  # September: mild
+        h.record(datetime(2026, 9, 1, 7, 0) + timedelta(days=d), 400)
+    target = datetime(2026, 12, 10, 7, 0)                # gap since October
+    assert h.forecast_next_24h(target)["2026-12-10T07:00"] == 1500.0
