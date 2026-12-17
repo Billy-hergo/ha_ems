@@ -24,7 +24,7 @@ from .energy_log import EnergyLogger
 from .epex import fetch_prices, resolve_zone
 from .optimizer import EmsOptimizer, EmsSnapshot, EvSnapshot
 from .forecast import fetch_solar_forecast, ConsumptionHistory, SolarCalibration, is_daylight, solar_window
-from .scheduler import build_schedule, current_scheduled_action
+from .scheduler import build_schedule, current_scheduled_action, plan_summary
 from .settings import EmsSettings
 
 logging.basicConfig(level=logging.INFO)
@@ -194,8 +194,12 @@ async def rebuild_schedule() -> None:
     bat_soc = await ha_client.get_float(s.battery_soc_sensor, default=50.0) or 50.0
     # Keep _solar_forecast raw (for learning); feed the house-calibrated copy to the planner.
     calibrated_solar = _solar_calib.apply(_solar_forecast, datetime.now()) if _solar_forecast else {}
+    # One-way efficiency from the user-facing round-trip figure.
+    rt = min(100.0, max(50.0, float(s.battery_roundtrip_efficiency or 85))) / 100.0
     try:
-        _schedule = build_schedule(
+        # Pure-Python DP (~0.1 s): run it off the event loop anyway.
+        _schedule = await asyncio.to_thread(
+            build_schedule,
             now=datetime.now(),
             solar_forecast=calibrated_solar,
             consumption_forecast=_consumption_history.forecast_next_24h(datetime.now()),
@@ -207,7 +211,9 @@ async def rebuild_schedule() -> None:
             battery_max_soc=s.battery_max_soc,
             battery_max_charge_kw=s.battery_max_charge_w / 1000,
             battery_max_discharge_kw=s.battery_max_discharge_w / 1000,
-            n_cheap_slots=s.cheap_lookahead_slots,
+            efficiency=rt ** 0.5,
+            cycle_cost_eur_kwh=float(s.battery_cycle_cost or 0.0),
+            allow_battery_export=bool(s.allow_battery_export),
         )
         _schedule_built_at = datetime.now().isoformat()
         _LOGGER.info("24h schedule built: %d slots", len(_schedule))
@@ -216,7 +222,10 @@ async def rebuild_schedule() -> None:
 
 
 async def schedule_loop():
-    """Rebuild the 24h schedule every 30 minutes."""
+    """Rebuild the 24h schedule every 15 minutes (one EPEX slot).
+
+    Receding horizon: each rebuild starts from the real SOC, so forecast
+    errors are corrected at the next slot."""
     await asyncio.sleep(15)  # brief startup delay for EPEX data
     while True:
         try:
@@ -228,7 +237,7 @@ async def schedule_loop():
             break
         except Exception as exc:
             _LOGGER.error("Schedule loop error: %s", exc)
-        await asyncio.sleep(30 * 60)
+        await asyncio.sleep(15 * 60)
 
 
 async def _publish_epex(data: dict) -> None:
@@ -365,6 +374,8 @@ async def run_optimizer():
     # Get scheduled action for this hour from 24h plan
     _sched_slot = current_scheduled_action(_schedule, datetime.now())
     _sched_bat  = _sched_slot.battery_action if _sched_slot else None
+    _sched_why  = _sched_slot.reason if _sched_slot else ""
+    _sched_grid = bool(_sched_slot.grid_charge) if _sched_slot else False
 
     snap = EmsSnapshot(
         solar_power_w=solar_w,
@@ -385,7 +396,9 @@ async def run_optimizer():
         epex_prices_today=_epex_data.get("prices_today", []) if _epex_data else [],
         mode=s.mode,
         now=datetime.now(),
-        scheduled_battery=_sched_bat,
+        scheduled_battery=_sched_bat if s.mode == "auto" else None,
+        scheduled_reason=_sched_why,
+        scheduled_grid_charge=_sched_grid,
     )
 
     decision = _optimizer.decide(snap)
@@ -498,16 +511,24 @@ async def api_forecast():
         "schedule": [
             {
                 "hour": s.hour.isoformat(),
-                "hour_label": s.hour.strftime("%H:00"),
+                "end": s.end.isoformat(),
+                "minutes": s.minutes,
+                "hour_label": s.hour.strftime("%H:%M"),
                 "solar_w": round(s.solar_forecast_w),
                 "consumption_w": round(s.consumption_forecast_w),
                 "buy_price": round(s.epex_buy_price, 4) if s.epex_buy_price is not None else None,
+                "sell_price": round(s.epex_sell_price, 4) if s.epex_sell_price is not None else None,
                 "battery_action": s.battery_action,
                 "battery_kw": s.battery_kw,
+                "grid_charge": s.grid_charge,
+                "soc_end_pct": s.soc_end_pct,
+                "grid_kw": s.grid_kw,
+                "cost_eur": s.cost_eur,
                 "reason": s.reason,
             }
             for s in _schedule
         ],
+        "summary": plan_summary(_schedule),
         "built_at": _schedule_built_at,
         "has_solar_forecast": bool(_solar_forecast),
         "has_history": _consumption_history.has_enough_data,
@@ -614,6 +635,9 @@ class SettingsUpdate(BaseModel):
     panel_tilt: Optional[int] = None
     panel_azimuth: Optional[int] = None
     battery_capacity_kwh: Optional[float] = None
+    battery_roundtrip_efficiency: Optional[float] = None
+    battery_cycle_cost: Optional[float] = None
+    allow_battery_export: Optional[bool] = None
 
 
 @app.post("/api/settings")
@@ -629,8 +653,15 @@ async def api_update_settings(body: SettingsUpdate):
     if _loop_task and "update_interval" in data:
         _loop_task.cancel()
         _loop_task = asyncio.create_task(ems_loop())
-    if any(k in data for k in ("panel_kwp","latitude","longitude","panel_tilt","panel_azimuth","battery_capacity_kwh")):
+    if any(k in data for k in ("panel_kwp","latitude","longitude","panel_tilt","panel_azimuth")):
         _solar_fetched_at = None  # invalidate cache so the rebuild refetches solar
+    if any(k in data for k in ("panel_kwp","latitude","longitude","panel_tilt","panel_azimuth",
+                               "battery_capacity_kwh","battery_roundtrip_efficiency",
+                               "battery_cycle_cost","allow_battery_export",
+                               "battery_min_soc","battery_max_soc",
+                               "battery_max_charge_w","battery_max_discharge_w",
+                               "tariff_a_consumption","tariff_b_consumption",
+                               "tariff_a_injection","tariff_b_injection")):
         asyncio.create_task(rebuild_schedule())
     await run_optimizer()
     return JSONResponse({"ok": True})
@@ -1000,6 +1031,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="sg-row"><span class="sg-key">Location</span><span id="v_panel_location" class="sg-val">&#8212;</span></div>
         <div class="sg-row"><span class="sg-key">Panel</span><span id="v_panel_spec" class="sg-val">&#8212;</span></div>
         <div class="sg-row"><span class="sg-key">Battery capacity</span><span id="v_battery_capacity_kwh" class="sg-val">&#8212;</span></div>
+        <div class="sg-row"><span class="sg-key">Planner</span><span id="v_planner" class="sg-val">&#8212;</span></div>
       </div>
       <div id="sg-panel-edit" class="sg-edit" style="display:none">
         <div class="field"><label>Latitude</label><input type="number" id="s_latitude" step="0.0001"></div>
@@ -1008,7 +1040,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="field"><label>Panel tilt (°, 0=horiz)</label><input type="number" id="s_panel_tilt" step="1" min="0" max="90"></div>
         <div class="field"><label>Panel azimuth (° from S: 0=S -90=E 90=W)</label><input type="number" id="s_panel_azimuth" step="1" min="-180" max="180"></div>
         <div class="field"><label>Battery capacity (kWh)</label><input type="number" id="s_battery_capacity_kwh" step="0.5" min="0"></div>
-        <button class="save-btn" onclick="saveGroup(['latitude','longitude','panel_kwp','panel_tilt','panel_azimuth','battery_capacity_kwh'],'sg-panel')">Save</button>
+        <div class="field"><label>Round-trip efficiency (%)</label><input type="number" id="s_battery_roundtrip_efficiency" step="1" min="50" max="100"></div>
+        <div class="field"><label>Battery wear cost (€/kWh discharged)</label><input type="number" id="s_battery_cycle_cost" step="0.005" min="0"></div>
+        <div class="field"><label>Battery may export to grid</label><select id="s_allow_battery_export"><option value="false">No — battery only covers the home</option><option value="true">Yes — sell when the price is worth it</option></select></div>
+        <button class="save-btn" onclick="saveGroup(['latitude','longitude','panel_kwp','panel_tilt','panel_azimuth','battery_capacity_kwh','battery_roundtrip_efficiency','battery_cycle_cost','allow_battery_export'],'sg-panel')">Save</button>
       </div>
     </div>
 
@@ -1295,7 +1330,7 @@ const I18N = {
         epex_prices:'EPEX SPOT prices', forecast_24h:'24h forecast', battery_plan:'24h battery plan',
         self_solar:'Solar self-use', imported:'Imported (kWh)', exported:'Exported (kWh)', cost:'Cost (€)', revenue:'Revenue (€)',
         fc_solar:'Forecast solar (kW)', fc_conso:'Forecast consumption (kW)',
-        act_charge:'Charge', act_discharge:'Discharge', act_idle:'Idle',
+        act_charge:'Charge', act_discharge:'Discharge', act_idle:'Idle', act_standby:'Hold',
         updated:'updated', solar_fc_on:'solar forecast', solar_fc_off:'no solar forecast',
         hist_ok:'consumption history OK', hist_default:'default consumption',
         calib_learn:'solar calibration learning…', calib_home:'home calibration', calib_cells:'cells learned', calib_today:'today',
@@ -1312,7 +1347,7 @@ const I18N = {
         epex_prices:'Prix EPEX SPOT', forecast_24h:'Prévisions 24h', battery_plan:'Plan batterie 24h',
         self_solar:'Autoconso. solaire', imported:'Importé (kWh)', exported:'Exporté (kWh)', cost:'Coût (€)', revenue:'Revenu (€)',
         fc_solar:'Solaire prévu (kW)', fc_conso:'Conso prévue (kW)',
-        act_charge:'Charge', act_discharge:'Décharge', act_idle:'Repos',
+        act_charge:'Charge', act_discharge:'Décharge', act_idle:'Repos', act_standby:'Réserve',
         updated:'màj', solar_fc_on:'prévision solaire', solar_fc_off:'sans prévision solaire',
         hist_ok:'historique conso OK', hist_default:'conso par défaut',
         calib_learn:'calibration solaire en apprentissage…', calib_home:'calibration maison', calib_cells:'cellules apprises', calib_today:'aujourd\\'hui',
@@ -1592,6 +1627,14 @@ async function loadSettings() {
     : 'Not configured';
   const capEl = document.getElementById('v_battery_capacity_kwh');
   if (capEl) capEl.textContent = (settingsRes.battery_capacity_kwh ?? '?') + ' kWh';
+  for (const k of ['battery_roundtrip_efficiency','battery_cycle_cost']) {
+    const el = document.getElementById('s_' + k);
+    if (el && settingsRes[k] != null) el.value = settingsRes[k];
+  }
+  const expEl = document.getElementById('s_allow_battery_export');
+  if (expEl) expEl.value = settingsRes.allow_battery_export ? 'true' : 'false';
+  const planEl = document.getElementById('v_planner');
+  if (planEl) planEl.textContent = `${settingsRes.battery_roundtrip_efficiency ?? 85}% RT · wear ${settingsRes.battery_cycle_cost ?? 0.02} €/kWh · export ${settingsRes.allow_battery_export ? 'on' : 'off'}`;
 
   _currentEvs = settingsRes.evs || [];
   renderEvFleet(_currentEvs);
@@ -1609,7 +1652,8 @@ function toggleEdit(id) {
 async function saveGroup(keys, groupId) {
   const body = {};
   const intKeys   = ['battery_max_charge_w','battery_max_discharge_w','battery_min_soc','battery_max_soc','update_interval','cheap_lookahead_slots','panel_tilt','panel_azimuth'];
-  const floatKeys = ['cheap_threshold','expensive_threshold','cheap_hysteresis','expensive_hysteresis','tariff_a_consumption','tariff_b_consumption','tariff_a_injection','tariff_b_injection','latitude','longitude','panel_kwp','battery_capacity_kwh'];
+  const floatKeys = ['cheap_threshold','expensive_threshold','cheap_hysteresis','expensive_hysteresis','tariff_a_consumption','tariff_b_consumption','tariff_a_injection','tariff_b_injection','latitude','longitude','panel_kwp','battery_capacity_kwh','battery_roundtrip_efficiency','battery_cycle_cost'];
+  const boolKeys  = ['allow_battery_export'];
 for (const key of keys) {
     let val;
     if (COMBO_FIELDS.includes(key)) {
@@ -1619,7 +1663,8 @@ for (const key of keys) {
       val = el.value;
     }
     if (val === '' || val === undefined) continue;
-    body[key] = intKeys.includes(key) ? parseInt(val) : floatKeys.includes(key) ? parseFloat(val) : val;
+    body[key] = intKeys.includes(key) ? parseInt(val) : floatKeys.includes(key) ? parseFloat(val)
+              : boolKeys.includes(key) ? (val === 'true') : val;
   }
   await fetch(BASE+'/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   await loadSettings();
@@ -1833,7 +1878,7 @@ setInterval(()=>{ if(_epexData) renderEpex(); }, 60*1000);
 setInterval(loadEpex, 15*60*1000);
 
 // ── 24h optimized battery plan (/api/forecast) ──
-const PLAN_MAP = {charge:{cls:"green",label:t('act_charge')},discharge:{cls:"yellow",label:t('act_discharge')},idle:{cls:"gray",label:t('act_idle')}};
+const PLAN_MAP = {charge:{cls:"green",label:t('act_charge')},discharge:{cls:"yellow",label:t('act_discharge')},standby:{cls:"blue",label:t('act_standby')},idle:{cls:"gray",label:t('act_idle')}};
 let _forecastChartInst = null, _forecastData = null;
 async function loadForecast() {
   try { _forecastData = await fetch(BASE+'/api/forecast').then(r=>r.json()); renderForecast(_forecastData); }
@@ -1856,8 +1901,7 @@ function renderForecast(d) {
   if (wrap)  wrap.style.display  = '';
   const now = new Date();
   body.innerHTML = sched.map(function(s) {
-    const h = new Date(s.hour);
-    const isCur = h.getHours() === now.getHours() && h.toDateString() === now.toDateString();
+    const isCur = new Date(s.hour) <= now && now < new Date(s.end || s.hour);
     const kw = s.battery_kw ? s.battery_kw.toFixed(2) : '';
     const price = s.buy_price != null ? s.buy_price.toFixed(4) : '--';
     return '<tr class="'+(isCur?'cur':'')+'"><td>'+s.hour_label+'</td>'
@@ -1870,6 +1914,7 @@ function renderForecast(d) {
     if (d.built_at) bits.push(t('updated')+' '+new Date(d.built_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}));
     bits.push(d.has_solar_forecast ? '☀ '+t('solar_fc_on') : t('solar_fc_off'));
     bits.push(d.has_history ? t('hist_ok') : t('hist_default'));
+    if (d.summary && d.summary.priced_slots) bits.push('💶 ' + d.summary.planned_cost_eur.toFixed(2) + ' € (' + (d.summary.savings_eur >= 0 ? '−' : '+') + Math.abs(d.summary.savings_eur).toFixed(2) + ' € vs no battery)');
     status.textContent = '· ' + bits.join(' · ');
   }
   // Solar/consumption forecast chart

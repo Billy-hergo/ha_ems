@@ -63,6 +63,10 @@ class EmsSettings:
     panel_tilt: int = 35
     panel_azimuth: int = 0
     battery_capacity_kwh: float = 10.0
+    # 24h planner
+    battery_roundtrip_efficiency: float = 85.0   # % energy recovered per kWh stored
+    battery_cycle_cost: float = 0.02             # €/kWh discharged (battery wear)
+    allow_battery_export: bool = False           # may the battery feed the grid?
 
 
 def load() -> EmsSettings:

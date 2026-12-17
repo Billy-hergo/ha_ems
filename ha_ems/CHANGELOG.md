@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.0
+
+### Changed
+- **Nouveau planificateur 24 h optimal** : l'heuristique « N heures les moins
+  chères / 4 heures les plus chères » est remplacée par une **programmation
+  dynamique** sur l'état de charge, qui calcule le plan de batterie au coût
+  minimal pour la facture réelle (`a × EPEX + b` à l'achat et à la revente).
+  - Résolution **15 minutes** (pas natif EPEX) au lieu de l'heure.
+  - Tient compte du **rendement aller-retour** : plus de recharge réseau quand
+    l'écart de prix ne couvre pas les pertes.
+  - Arbitre entre **stocker le solaire** et **l'exporter** selon le vrai prix de
+    revente.
+  - Nouvelle action **« Réserve » (standby)** : garde l'énergie pour les créneaux
+    plus chers au lieu de la dépenser dès que la maison consomme.
+  - Le plan est recalculé **toutes les 15 minutes** depuis le SOC réel (au lieu
+    de 30 minutes), en tâche de fond.
+  - Le tableau du plan affiche le **coût prévu et l'économie** par rapport à la
+    même journée sans batterie ; `/api/forecast` expose par créneau le SOC
+    prévu, l'échange réseau et le coût, plus un résumé `summary`.
+- **Le plan est la seule source de décision en mode AUTO** : les règles par
+  seuils (bon marché / cher / look-ahead) ne servent plus que de secours quand
+  aucun plan n'existe. Elles ne peuvent plus contredire le plan.
+  Garde-fous temps réel : limites de SOC, surplus solaire imprévu toujours
+  stocké, et une charge *solaire* prévue ne force jamais une charge réseau si un
+  nuage passe.
+
+### Added
+- Réglages **Rendement aller-retour** (85 %), **Coût d'usure batterie**
+  (0,02 €/kWh déchargé) et **Export batterie vers le réseau** (désactivé par
+  défaut) dans le groupe *Forecast & Panel*.
+- Le plan est aussi recalculé immédiatement après un changement de tarif,
+  de limites de SOC ou de puissance batterie.
+
 ## 0.6.12
 
 ### Fixed

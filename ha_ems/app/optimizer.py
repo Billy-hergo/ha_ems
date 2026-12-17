@@ -1,5 +1,9 @@
 """
-HA EMS -- Decision engine (v0.6.1).
+HA EMS -- Decision engine.
+
+In AUTO mode the 24h planner (scheduler.py) decides the battery; this engine
+follows the plan with real-time guards (SOC limits, unplanned solar surplus,
+EV urgency). The rules below are the fallback when no plan is available.
 
 Three optimizer improvements:
   1. Hysteresis: avoid oscillating near cheap/expensive thresholds by requiring
@@ -65,6 +69,8 @@ class EmsSnapshot:
     mode: str = MODE_AUTO
     now: datetime = field(default_factory=datetime.now)
     scheduled_battery: Optional[str] = None  # from 24h planner
+    scheduled_reason: str = ""               # planner's explanation for the slot
+    scheduled_grid_charge: bool = False      # planned charge needs grid power
 
 
 @dataclass
@@ -228,18 +234,12 @@ class EmsOptimizer:
             result.reason = f"EV urgent charge before departure: {', '.join(ev.name for ev in urgent)}"
             return
 
-        # 2b. Follow 24h optimized schedule (overrides reactive rules 3–7)
-        if snap.scheduled_battery and snap.scheduled_battery != "idle":
-            if snap.scheduled_battery == "charge" and snap.battery_soc_pct < snap.battery_max_soc:
-                result.battery = BAT_CHARGE
-                result.ev_decisions = self._decide_evs(snap, should_charge=True)
-                result.reason = "24h optimized schedule — charge"
-                return
-            if snap.scheduled_battery == "discharge" and snap.battery_soc_pct > snap.battery_min_soc:
-                result.battery = BAT_DISCHARGE
-                result.ev_decisions = self._all_evs_pause(snap)
-                result.reason = "24h optimized schedule — discharge"
-                return
+        # 2b. The 24h optimized plan is the single source of battery decisions.
+        # The reactive threshold rules below (3–6) are only a fallback when no
+        # plan covers the current slot (no EPEX prices, planner not run yet).
+        if snap.scheduled_battery:
+            self._follow_schedule(snap, surplus_w, result)
+            return
 
         # 3. Cheap tariff (hysteresis) or look-ahead optimal slot
         if (is_cheap or is_optimal) and snap.battery_soc_pct < snap.battery_max_soc:
@@ -280,6 +280,48 @@ class EmsOptimizer:
             return
 
         result.reason = "No action needed"
+
+    def _follow_schedule(self, snap, surplus_w, result):
+        """Apply the planned action, with real-time guards.
+
+        Forecasts are never perfect: an unexpected solar surplus is always
+        stored (when the plan only said hold/idle), and SOC limits always win.
+        """
+        plan = snap.scheduled_battery
+        soc = snap.battery_soc_pct
+        why = f" — {snap.scheduled_reason}" if snap.scheduled_reason else ""
+        can_charge = soc < snap.battery_max_soc
+        can_discharge = soc > snap.battery_min_soc
+
+        if plan == BAT_CHARGE and can_charge and (snap.scheduled_grid_charge or surplus_w > 200):
+            result.battery = BAT_CHARGE
+            result.reason = f"Plan: charge{why}"
+        elif plan == BAT_DISCHARGE and can_discharge:
+            result.battery = BAT_DISCHARGE
+            result.reason = f"Plan: discharge{why}"
+        elif surplus_w > 200 and can_charge:
+            result.battery = BAT_CHARGE
+            result.reason = f"Unplanned solar surplus {surplus_w:.0f}W — charging battery"
+        elif plan == BAT_STANDBY and can_discharge:
+            result.battery = BAT_STANDBY
+            result.reason = f"Plan: hold{why}"
+        else:
+            result.battery = BAT_IDLE
+            if plan == BAT_IDLE:
+                result.reason = f"Plan: idle{why}"
+            elif plan == BAT_CHARGE and can_charge:
+                result.reason = "Plan: solar charge, but no surplus right now — idle"
+            else:
+                result.reason = f"Plan: {plan} not possible at {soc:.0f}% SOC"
+
+        # EVs follow cheap grid charging and real solar surplus; otherwise the
+        # overnight window / urgency logic applies as usual.
+        grid_charging = result.battery == BAT_CHARGE and snap.scheduled_grid_charge
+        if result.battery == BAT_DISCHARGE:
+            result.ev_decisions = self._all_evs_pause(snap)
+        else:
+            result.ev_decisions = self._decide_evs(
+                snap, should_charge=surplus_w > 200 or grid_charging, use_window=True)
 
     def _decide_eco(self, snap, surplus_w, result):
         if snap.battery_soc_pct < snap.battery_min_soc:
