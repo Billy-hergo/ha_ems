@@ -2,13 +2,13 @@
 
 A Home Assistant add-on that optimizes solar self-consumption, battery cycling, and EV charging using a rule-based engine and real-time EPEX SPOT day-ahead prices. Everything is configured from a built-in ingress dashboard — no YAML required.
 
-![Version](https://img.shields.io/badge/version-0.5.15-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
+![Version](https://img.shields.io/badge/version-0.7.0-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
 
 ---
 
 ## Features
 
-- **24h cost optimizer** — plans the next 24 hours using solar production forecasts (Forecast.Solar API), historical consumption patterns, and EPEX day-ahead prices; the battery follows the schedule, falling back to real-time reactive rules
+- **24h cost optimizer** — plans the next 24 hours at 15-minute resolution using solar production forecasts (Forecast.Solar API), historical consumption patterns, and EPEX day-ahead prices. Dynamic programming finds the cheapest battery plan, accounting for round-trip losses and battery wear; in AUTO mode the battery follows the plan, with reactive rules only as a fallback
 - **Rule-based optimizer** — decides every N seconds whether to charge/discharge the battery and charge EVs, based on solar production, grid state, tariff, and battery SOC
 - **EPEX SPOT prices** — fetches day-ahead prices from the ENTSO-E Transparency Platform; supports 15 European bidding zones
 - **Effective tariff formula** — models your real electricity bill as `a × EPEX + b` separately for consumption and injection (covers grid fees, taxes, supplier margin)
@@ -40,7 +40,7 @@ ha_ems/
 └── app/
     ├── main.py          # FastAPI app + full dashboard HTML/CSS/JS (single file)
     ├── optimizer.py     # Stateful rule-based decision engine (hysteresis, look-ahead, urgency)
-    ├── scheduler.py     # 24h greedy cost optimizer (solar forecast + EPEX prices)
+    ├── scheduler.py     # 24h cost optimizer (dynamic programming, 15-min slots)
     ├── forecast.py      # Forecast.Solar API client + consumption history buffer
     ├── energy_html.py   # Energy tab HTML (flow diagram, EPEX chart, 24h plan)
     ├── settings.py      # Settings dataclass, load/save from /data/
@@ -175,15 +175,26 @@ You can configure any number of vehicles. Each vehicle has its own card in the S
 |-------|---------|-------------|
 | Name | EV | Display name for this vehicle (e.g. "Skoda Enyaq") |
 | Charger switch | — | Switch to start/stop charging |
-| SOC sensor | — | EV state of charge (%) — optional; if absent, the optimizer assumes the vehicle needs charge when the switch is on |
+| SOC sensor | — | EV state of charge (%) — needed to plan the charge; an unavailable value is treated as unknown, never as 0 % |
+| Charging power sensor | — | **Recommended.** Power drawn by the charger (W/kW). Used to remove the car from the house load (no on/off flapping on solar, clean consumption history) and to detect that the car is plugged in |
+| Plugged-in sensor | — | Optional binary sensor (`on` / `plugged` / `connected`…). Without it, the car counts as plugged when it draws power, or when its SOC is below target |
 | Target SOC | 80% | Charge EV up to this level |
-| Departure time | 07:00 | Used to define the overnight charge window (21:00 → departure) |
+| Departure time | 07:00 | The car must reach the target SOC by then |
 | Max charge power | 7400 W | EV charger power limit |
-| Capacity | 40 kWh | Battery capacity — used to calculate urgency (hours needed to reach target SOC) |
+| Min charge power | 1400 W | Lowest power the charger runs at (≈ 6 A single-phase); solar charging starts only when the surplus covers it |
+| Capacity | 40 kWh | Battery capacity — used to compute the energy needed and urgency |
 
 Use the **+ Add vehicle** button to add more EVs, and **✕** to remove one. Click **Save fleet** to persist the list.
 
-The optimizer decides each EV independently: if a vehicle is connected (charger switch ON or SOC reading present) and its SOC is below the target, it charges when conditions are met (cheap tariff, solar surplus, or overnight window). Multiple EVs can charge simultaneously.
+How each EV is decided (AUTO mode), in priority order:
+
+1. **Not plugged in / target reached** → pause
+2. **Urgent** — departure is close and the remaining time barely covers the charge → charge
+3. **Planned slot** — the energy needed to reach the target is placed on the **cheapest 15-minute slots before departure**; solar that the battery plan would export counts at the sell price, so sunny hours are used when the car is home. If the prices up to departure are not published yet (before ~13:00 for tomorrow morning), it waits for them
+4. **Solar surplus** (computed without the car's own consumption) ≥ the charger's minimum power → charge; keeps charging while the surplus covers half of it
+5. Otherwise pause (the old 21:00 → departure window is only used when no plan is possible)
+
+Each start/stop is kept for at least 5 minutes, the charger switch is only commanded when it must change, and the home battery is held (not discharged) while a car charges from the grid. The reason for each decision is shown on the vehicle card and in the `reason` attribute of `sensor.ha_ems_ev_<name>_decision`.
 
 **Migration from < 0.5.5:** if you had a single EV configured, it is automatically converted to a one-entry fleet on the first boot after the upgrade.
 
@@ -199,8 +210,11 @@ Required for the 24h cost optimizer to produce a solar-aware schedule. Leave `Pa
 | Panel tilt | 35° | Tilt angle: 0 = horizontal, 90 = vertical |
 | Panel azimuth | 0° | Azimuth from south: 0 = south, −90 = east, 90 = west |
 | Battery capacity | 10 kWh | Usable battery capacity (needed for the 24h schedule) |
+| Round-trip efficiency | 85 % | Share of each stored kWh you get back; grid charging is only planned when the price spread covers this loss |
+| Battery wear cost | 0.02 €/kWh | Cost charged per kWh discharged, so the battery is not cycled for tiny price differences (0 = ignore wear) |
+| Battery may export to grid | No | When *Yes*, the plan may discharge the battery into the grid when the sell price is worth it |
 
-Solar forecasts are fetched from [Forecast.Solar](https://forecast.solar) (free public API, no account needed). The forecast is refreshed every 30 minutes alongside the schedule rebuild.
+Solar forecasts are fetched from [Forecast.Solar](https://forecast.solar) (free public API, no account needed). The forecast is refreshed every 2 hours during daylight; the schedule itself is rebuilt every 15 minutes.
 
 #### Tariff & Optimizer
 
@@ -211,7 +225,7 @@ Solar forecasts are fetched from [Forecast.Solar](https://forecast.solar) (free 
 | Expensive threshold | 0.25 €/kWh | Effective consumption price above which battery discharge is triggered |
 | Cheap hysteresis | 0.01 €/kWh | Dead-band above cheap threshold before stopping cheap-mode charging (avoids oscillation) |
 | Expensive hysteresis | 0.01 €/kWh | Dead-band below expensive threshold before stopping discharge (avoids oscillation) |
-| Look-ahead slots | 4 | Number of cheapest remaining EPEX slots per day to charge in, even if price is above cheap threshold |
+| Look-ahead slots | 4 | Number of cheapest remaining EPEX slots per day to charge in, even if price is above cheap threshold (fallback rules only) |
 | Update interval | 60 s | How often the optimizer runs |
 | **Consumption a** | 1.0 | EPEX multiplier for the price you pay when buying from the grid |
 | **Consumption b** | 0.0 €/kWh | Fixed offset for the price you pay (grid fees, taxes, margin) |
@@ -238,14 +252,39 @@ Rule priority order, evaluated each cycle:
 
 1. **Battery below min SOC** → force charge from grid, pause all EVs
 2. **EV urgency** → if an EV must charge now to reach its target SOC before departure (based on SOC gap, capacity, and max charge power), charge it immediately regardless of tariff
-3. **24h optimized schedule** → if a day-ahead schedule has been computed (requires panel configuration + EPEX data), follow its charge/discharge recommendation for the current hour
-4. **Cheap tariff** (with hysteresis) or **EPEX look-ahead optimal slot** → grid-charge battery and all connected EVs
-5. **Solar surplus** (> 200 W deadband) → charge battery first, then all connected EVs
-6. **Expensive tariff** (with hysteresis) → discharge battery to cover load, pause EVs
-7. **EV overnight window** (21:00 → departure) → charge each EV independently if within its window
-8. **Default** → idle
+3. **24h optimized plan** → when a plan covers the current 15-minute slot, it is the **only** source of battery decisions:
+   - `charge` → charge (grid charge only if the plan needs grid power; a planned *solar* charge never forces grid charging when a cloud passes)
+   - `discharge` → discharge to cover the home (or export, if allowed)
+   - `standby` → hold the charge for pricier slots later (needs the *Standby switch*; without it the inverter's own self-consumption logic applies)
+   - `idle` → nothing to do
+   - Real-time guards: SOC limits always win, and an **unplanned** solar surplus is always stored
+4. *Fallback, only when no plan is available* (no EPEX prices yet, planner not run): cheap tariff / look-ahead slot → grid charge; solar surplus → charge; expensive tariff → discharge; EV overnight window; otherwise idle
 
-The 24h schedule is rebuilt every 30 minutes. It uses a two-pass greedy algorithm: first classifying hours as solar-surplus (free charge), cheapest-N grid slots (grid charge), or most-expensive deficit hours (discharge); then walking chronologically to ensure battery SOC constraints are respected.
+#### How the plan is computed
+
+The plan is rebuilt every 15 minutes from the real battery SOC (receding horizon, so forecast errors are corrected at each slot). It covers the next 24 h in 15-minute slots, up to the last known EPEX price.
+
+The home-load forecast comes from your own history. At start-up (and whenever the house power sensor changes) the add-on imports up to 13 months of Home Assistant **long-term statistics** (hourly means the recorder keeps forever for sensors with a `state_class`), plus the last 10 days of detailed history. Each past day then votes for the forecast of the same hour, weighted by how similar it is to the day being forecast:
+
+- **recency** — last week matters more than last month;
+- **habits** — same weekday first, then the same kind of day (workday / Saturday / Sunday or **public holiday**, for BE, FR, NL and DE);
+- **season** — from one year back, days at the same time of year (heating, heat pump, lighting).
+
+The forecast is the weighted **median** of those votes, so one unusual day does not skew it.
+
+The forecast keeps getting better on its own:
+
+- **Nightly self-tuning** — every night it forecasts each of the last 28 days using only the data recorded before that day, compares with what really happened, and keeps the weighting of recency / habits / season that predicts *your* house best. The resulting error is shown under the plan and in `/api/forecast` (`consumption_accuracy`).
+- **Intra-day correction** — if the last 3 hours ran above or below forecast (guests, home office, away), the next hours follow, fading out over ~4 hours. A flat 500 W is used only when no history exists at all.
+
+For every slot the optimizer knows the forecast home load, the (house-calibrated) solar forecast and the effective buy/sell prices (`a × EPEX + b`). **Dynamic programming** over the stored energy finds the battery trajectory with the lowest total grid cost, where:
+
+- charging stores `√efficiency` of each kWh, discharging delivers `√efficiency` of it (round-trip = the configured efficiency);
+- each discharged kWh costs the configured wear cost;
+- energy left in the battery at the end of the horizon is valued at the cheapest price of the horizon, so the plan neither hoards energy nor fills the battery from the grid for nothing;
+- unless export is allowed, the battery can only cover the home load.
+
+This is exact up to the SOC discretisation (200 levels) and runs in well under a second on a Raspberry Pi, without any numerical library. The plan table shows the expected cost and the saving compared with the same day without a battery.
 
 ### ECO
 
@@ -312,7 +351,7 @@ The add-on exposes a small REST API on its ingress port (used by the dashboard):
 | POST | `/api/mode` | Change optimizer mode |
 | GET | `/api/epex` | Latest EPEX price data (prices_today, prices_tomorrow, stats) |
 | GET | `/api/entities` | All HA entities (used to populate sensor picker) |
-| GET | `/api/forecast` | 24h battery schedule (per-hour action, solar/consumption forecast, EPEX price) |
+| GET | `/api/forecast` | 24h battery plan (per 15-min slot: action, power, planned SOC, grid exchange, cost; forecasts; prices) plus an expected cost / saving summary |
 
 ---
 

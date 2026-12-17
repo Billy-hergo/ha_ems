@@ -1,5 +1,87 @@
 # Changelog
 
+## 0.7.0
+
+### Changed
+- **Nouveau planificateur 24 h optimal** : l'heuristique « N heures les moins
+  chères / 4 heures les plus chères » est remplacée par une **programmation
+  dynamique** sur l'état de charge, qui calcule le plan de batterie au coût
+  minimal pour la facture réelle (`a × EPEX + b` à l'achat et à la revente).
+  - Résolution **15 minutes** (pas natif EPEX) au lieu de l'heure.
+  - Tient compte du **rendement aller-retour** : plus de recharge réseau quand
+    l'écart de prix ne couvre pas les pertes.
+  - Arbitre entre **stocker le solaire** et **l'exporter** selon le vrai prix de
+    revente.
+  - Nouvelle action **« Réserve » (standby)** : garde l'énergie pour les créneaux
+    plus chers au lieu de la dépenser dès que la maison consomme.
+  - Le plan est recalculé **toutes les 15 minutes** depuis le SOC réel (au lieu
+    de 30 minutes), en tâche de fond.
+  - Le tableau du plan affiche le **coût prévu et l'économie** par rapport à la
+    même journée sans batterie ; `/api/forecast` expose par créneau le SOC
+    prévu, l'échange réseau et le coût, plus un résumé `summary`.
+- **Le plan est la seule source de décision en mode AUTO** : les règles par
+  seuils (bon marché / cher / look-ahead) ne servent plus que de secours quand
+  aucun plan n'existe. Elles ne peuvent plus contredire le plan.
+  Garde-fous temps réel : limites de SOC, surplus solaire imprévu toujours
+  stocké, et une charge *solaire* prévue ne force jamais une charge réseau si un
+  nuage passe.
+
+- **Prévision de consommation : saisons et habitudes** :
+  - au démarrage (et quand on change le capteur de consommation maison),
+    l'add-on **importe jusqu'à 13 mois de statistiques long terme** de Home
+    Assistant (moyennes horaires conservées à vie par le recorder), complétées
+    par l'historique détaillé des 10 derniers jours ;
+  - chaque jour passé « vote » pour la prévision avec un poids selon sa
+    ressemblance au jour prévu : **récence**, **même jour de la semaine**
+    (habitudes), **type de jour** (semaine / samedi / dimanche ou **jour
+    férié** — BE, FR, NL, DE) et, à partir d'un an, **même période de l'année**
+    (saison : chauffage, pompe à chaleur, éclairage) ;
+  - **médiane pondérée** : une journée inhabituelle ne fausse pas la prévision ;
+  - **le modèle s'améliore tout seul** : chaque nuit, il se teste sur les 4
+    dernières semaines (prévision de chaque jour avec les seules données
+    d'avant, comparée à la réalité) et ajuste l'importance de la récence, des
+    habitudes et de la saison pour **votre** maison. L'erreur obtenue est
+    affichée sous le plan (« erreur prévision conso ») ;
+  - **correction en cours de journée** : si les 3 dernières heures ont été
+    au-dessus ou en dessous de la prévision (invités, télétravail, absence),
+    les heures suivantes suivent, puis l'effet s'estompe ;
+  - historique conservé **13 mois**, compacté en une moyenne par heure ;
+  - le forfait 500 W ne sert plus que s'il n'existe **aucun** historique.
+
+- **Recharge des véhicules électriques revue** :
+  - **planification** : la recharge est placée sur les **créneaux les moins
+    chers avant l'heure de départ** (le solaire qui serait exporté compte au
+    prix de revente), au lieu de démarrer dès 21 h quel que soit le prix. Si
+    les prix jusqu'au départ ne sont pas encore publiés, l'add-on attend ;
+  - **plus de marche/arrêt en boucle au soleil** : le surplus est calculé
+    **hors voiture** (le capteur maison l'incluait, la recharge annulait le
+    surplus et s'arrêtait au cycle suivant) ;
+  - la recharge solaire démarre seulement si le surplus couvre la **puissance
+    minimale du chargeur** (1,4 kW par défaut), continue tant qu'il en couvre la
+    moitié, et chaque décision est **tenue au moins 5 minutes** ;
+  - un **SOC indisponible** n'est plus lu comme 0 % (ce qui déclenchait une
+    fausse « recharge urgente ») ;
+  - détection **branché / débranché** par un capteur dédié ou par la puissance
+    mesurée, au lieu de « SOC < 100 % » ;
+  - la **batterie maison ne se vide plus dans la voiture** pendant une recharge
+    réseau ;
+  - l'interrupteur du chargeur n'est commandé que **quand il doit changer**
+    (plus d'appel on/off toutes les minutes) ;
+  - la raison de chaque décision s'affiche sur la carte du véhicule et dans
+    l'attribut `reason` de `sensor.ha_ems_ev_<nom>_decision`.
+- **La recharge de la voiture est retirée de la consommation maison** apprise
+  (sinon la prévision apprenait de faux pics), quand un capteur de puissance
+  du véhicule est configuré.
+
+### Added
+- Par véhicule : **capteur de puissance de recharge** (recommandé),
+  **capteur « branché »** (optionnel) et **puissance minimale** du chargeur.
+- Réglages **Rendement aller-retour** (85 %), **Coût d'usure batterie**
+  (0,02 €/kWh déchargé) et **Export batterie vers le réseau** (désactivé par
+  défaut) dans le groupe *Forecast & Panel*.
+- Le plan est aussi recalculé immédiatement après un changement de tarif,
+  de limites de SOC ou de puissance batterie.
+
 ## 0.6.12
 
 ### Fixed

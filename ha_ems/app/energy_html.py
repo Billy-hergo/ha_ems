@@ -91,6 +91,7 @@ ENERGY_HTML = r"""<!DOCTYPE html>
   .plan-badge.charge{background:#1a3a2a;color:#34d399}
   .plan-badge.discharge{background:#3a1a1a;color:#f87171}
   .plan-badge.idle{background:#1f2937;color:var(--muted)}
+  .plan-badge.standby{background:#1a2a3a;color:#60a5fa}
   .no-plan{font-size:.82rem;color:var(--muted);text-align:center;padding:1.5rem 0}
 </style>
 </head>
@@ -550,15 +551,14 @@ function renderPlan() {
   document.getElementById('no-plan').style.display = 'none';
   document.getElementById('plan-table').style.display = '';
 
-  const nowH = new Date().getHours();
+  const now = new Date();
   const tbody = document.getElementById('plan-body');
   tbody.innerHTML = '';
   const fmtW = w => w >= 1000 ? (w/1000).toFixed(1)+'k' : Math.round(w)+'';
   const fmtP = p => p != null ? (p*100).toFixed(1) : '--';
 
   for (const slot of _forecast.schedule) {
-    const h = new Date(slot.hour).getHours();
-    const isCurrent = h === nowH;
+    const isCurrent = new Date(slot.hour) <= now && now < new Date(slot.end || slot.hour);
     const tr = document.createElement('tr');
     if (isCurrent) tr.className = 'plan-now';
     const badge = `<span class="plan-badge ${slot.battery_action}">${slot.battery_action}</span>`;
