@@ -194,6 +194,7 @@ async def rebuild_schedule() -> None:
     buy_prices  = [{**p, "price_eur_kwh": p["price_eur_kwh"]*s.tariff_a_consumption+s.tariff_b_consumption} for p in all_epex]
     sell_prices = [{**p, "price_eur_kwh": p["price_eur_kwh"]*s.tariff_a_injection+s.tariff_b_injection} for p in all_epex]
     bat_soc = await ha_client.get_float(s.battery_soc_sensor, default=50.0) or 50.0
+    lim = await refresh_battery_limits()
     # Keep _solar_forecast raw (for learning); feed the house-calibrated copy to the planner.
     calibrated_solar = _solar_calib.apply(_solar_forecast, datetime.now()) if _solar_forecast else {}
     # One-way efficiency from the user-facing round-trip figure.
@@ -209,18 +210,82 @@ async def rebuild_schedule() -> None:
             epex_sell_prices=sell_prices,
             battery_soc_pct=bat_soc,
             battery_capacity_kwh=s.battery_capacity_kwh,
-            battery_min_soc=s.battery_min_soc,
-            battery_max_soc=s.battery_max_soc,
-            battery_max_charge_kw=s.battery_max_charge_w / 1000,
-            battery_max_discharge_kw=s.battery_max_discharge_w / 1000,
+            battery_min_soc=lim["min_soc"],
+            battery_max_soc=lim["max_soc"],
+            battery_max_charge_kw=lim["max_charge_w"] / 1000,
+            battery_max_discharge_kw=lim["max_discharge_w"] / 1000,
             efficiency=rt ** 0.5,
             cycle_cost_eur_kwh=float(s.battery_cycle_cost or 0.0),
             allow_battery_export=bool(s.allow_battery_export),
         )
         _schedule_built_at = datetime.now().isoformat()
+        _schedule_limits.clear()
+        _schedule_limits.update(lim)
         _LOGGER.info("24h schedule built: %d slots", len(_schedule))
     except Exception as exc:
         _LOGGER.error("Schedule build error: %s", exc)
+
+
+_battery_limits: dict = {}        # effective limits, refreshed every cycle
+_schedule_limits: dict = {}       # limits the current plan was built with
+
+
+async def _read_limit(entity_id: str, kind: str, voltage: float):
+    """Read one battery limit from an entity; None when unusable.
+
+    kind "power" → W (W, kW, or A × nominal voltage); kind "soc" → %.
+    """
+    if not entity_id:
+        return None
+    data = await ha_client.get_state(entity_id)
+    if not data:
+        return None
+    try:
+        val = float(data.get("state"))
+    except (TypeError, ValueError):
+        return None
+    unit = ((data.get("attributes") or {}).get("unit_of_measurement") or "").strip()
+    if kind == "power":
+        if unit == "kW":
+            val *= 1000.0
+        elif unit == "A":
+            val *= voltage
+        return val if 0 < val <= 100_000 else None
+    return val if 0 <= val <= 100 else None
+
+
+async def refresh_battery_limits() -> dict:
+    """Effective battery limits: linked entity if set and valid, else the
+    fixed value from the settings."""
+    global _battery_limits
+    s = _settings
+    v = float(s.battery_nominal_voltage or 51.2)
+    out = {}
+    for key, ent, kind, fixed in (
+        ("max_charge_w",    s.battery_max_charge_entity,    "power", s.battery_max_charge_w),
+        ("max_discharge_w", s.battery_max_discharge_entity, "power", s.battery_max_discharge_w),
+        ("min_soc",         s.battery_min_soc_entity,       "soc",   s.battery_min_soc),
+        ("max_soc",         s.battery_max_soc_entity,       "soc",   s.battery_max_soc),
+    ):
+        val = await _read_limit(ent, kind, v)
+        if ent and val is None:
+            _LOGGER.warning("Battery %s: %s unavailable — using fixed %s", key, ent, fixed)
+        out[key] = round(val, 1) if val is not None else float(fixed)
+        out[key + "_source"] = ent if val is not None else "fixed"
+    if out["min_soc"] >= out["max_soc"]:
+        _LOGGER.warning("Battery SOC range %s–%s%% invalid — using fixed %s–%s%%",
+                        out["min_soc"], out["max_soc"], s.battery_min_soc, s.battery_max_soc)
+        out["min_soc"], out["max_soc"] = float(s.battery_min_soc), float(s.battery_max_soc)
+        out["min_soc_source"] = out["max_soc_source"] = "fixed"
+    _battery_limits = out
+    return out
+
+
+def _limits_changed(a: dict, b: dict) -> bool:
+    keys = ("max_charge_w", "max_discharge_w", "min_soc", "max_soc")
+    if not a or not b:
+        return bool(a) != bool(b)
+    return any(abs(a[k] - b[k]) > (50 if k.endswith("_w") else 0.5) for k in keys)
 
 
 async def backfill_consumption(days: int = 400) -> None:
@@ -463,6 +528,14 @@ async def run_optimizer():
         _now = datetime.now()
         _solar_calib.observe(_now, solar_w, _solar_forecast.get(_now.strftime("%Y-%m-%dT%H:00")))
 
+    # Battery limits may follow inverter entities: re-plan when they change.
+    lim = await refresh_battery_limits()
+    if _schedule and _limits_changed(lim, _schedule_limits):
+        _LOGGER.info("Battery limits changed — rebuilding the plan")
+        _schedule_limits.clear()
+        _schedule_limits.update(lim)   # avoid re-triggering every cycle
+        asyncio.create_task(rebuild_schedule())
+
     # Get scheduled action for this hour from 24h plan
     _sched_slot = current_scheduled_action(_schedule, datetime.now())
     _sched_bat  = _sched_slot.battery_action if _sched_slot else None
@@ -474,10 +547,10 @@ async def run_optimizer():
         grid_power_w=grid_w,
         house_power_w=house_w,
         battery_soc_pct=bat_soc,
-        battery_min_soc=s.battery_min_soc,
-        battery_max_soc=s.battery_max_soc,
-        battery_max_charge_w=s.battery_max_charge_w,
-        battery_max_discharge_w=s.battery_max_discharge_w,
+        battery_min_soc=lim["min_soc"],
+        battery_max_soc=lim["max_soc"],
+        battery_max_charge_w=lim["max_charge_w"],
+        battery_max_discharge_w=lim["max_discharge_w"],
         evs=ev_snapshots,
         tariff_eur_kwh=effective_consumption,
         cheap_threshold=s.cheap_threshold,
@@ -698,7 +771,7 @@ async def api_power_history():
 
 @app.get("/api/settings")
 async def api_get_settings():
-    return JSONResponse(asdict(_settings))
+    return JSONResponse({**asdict(_settings), "_effective_battery": _battery_limits})
 
 
 class SettingsUpdate(BaseModel):
@@ -720,6 +793,11 @@ class SettingsUpdate(BaseModel):
     battery_max_discharge_w: Optional[int] = None
     battery_min_soc: Optional[int] = None
     battery_max_soc: Optional[int] = None
+    battery_max_charge_entity: Optional[str] = None
+    battery_max_discharge_entity: Optional[str] = None
+    battery_min_soc_entity: Optional[str] = None
+    battery_max_soc_entity: Optional[str] = None
+    battery_nominal_voltage: Optional[float] = None
     evs: Optional[list] = None
     tariff_sensor: Optional[str] = None
     tariff_a_consumption: Optional[float] = None
@@ -768,6 +846,9 @@ async def api_update_settings(body: SettingsUpdate):
                                "battery_cycle_cost","allow_battery_export",
                                "battery_min_soc","battery_max_soc",
                                "battery_max_charge_w","battery_max_discharge_w",
+                               "battery_max_charge_entity","battery_max_discharge_entity",
+                               "battery_min_soc_entity","battery_max_soc_entity",
+                               "battery_nominal_voltage",
                                "tariff_a_consumption","tariff_b_consumption",
                                "tariff_a_injection","tariff_b_injection")):
         asyncio.create_task(rebuild_schedule())
@@ -1070,10 +1151,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="field"><label>Discharge switch</label><div class="combo"><input class="combo-input" id="s_battery_discharge_switch" placeholder="Search switch..." autocomplete="off"><ul class="combo-list" id="sl_battery_discharge_switch"></ul></div></div>
         <div class="field"><label>Standby switch (optional)</label><div class="combo"><input class="combo-input" id="s_battery_standby_switch" placeholder="Search switch..." autocomplete="off"><ul class="combo-list" id="sl_battery_standby_switch"></ul></div></div>
         <div class="field"><label>Max charge (W)</label><input type="number" id="s_battery_max_charge_w" min="100" max="20000"></div>
+        <div class="field"><label>↳ or follow entity (W, kW or A)</label><div class="combo"><input class="combo-input" id="s_battery_max_charge_entity" placeholder="Fixed value above — or pick an entity..." autocomplete="off"><ul class="combo-list" id="sl_battery_max_charge_entity"></ul></div></div>
         <div class="field"><label>Max discharge (W)</label><input type="number" id="s_battery_max_discharge_w" min="100" max="20000"></div>
+        <div class="field"><label>↳ or follow entity (W, kW or A)</label><div class="combo"><input class="combo-input" id="s_battery_max_discharge_entity" placeholder="Fixed value above — or pick an entity..." autocomplete="off"><ul class="combo-list" id="sl_battery_max_discharge_entity"></ul></div></div>
         <div class="field"><label>Min SOC (%)</label><input type="number" id="s_battery_min_soc" min="0" max="50"></div>
+        <div class="field"><label>↳ or follow entity (%)</label><div class="combo"><input class="combo-input" id="s_battery_min_soc_entity" placeholder="Fixed value above — or pick an entity..." autocomplete="off"><ul class="combo-list" id="sl_battery_min_soc_entity"></ul></div></div>
         <div class="field"><label>Max SOC (%)</label><input type="number" id="s_battery_max_soc" min="50" max="100"></div>
-        <button class="save-btn" onclick="saveGroup(['battery_soc_sensor','battery_charge_switch','battery_discharge_switch','battery_standby_switch','battery_max_charge_w','battery_max_discharge_w','battery_min_soc','battery_max_soc'],'sg-bat')">Save</button>
+        <div class="field"><label>↳ or follow entity (%)</label><div class="combo"><input class="combo-input" id="s_battery_max_soc_entity" placeholder="Fixed value above — or pick an entity..." autocomplete="off"><ul class="combo-list" id="sl_battery_max_soc_entity"></ul></div></div>
+        <div class="field"><label>Battery voltage (V) — only for limits in A</label><input type="number" id="s_battery_nominal_voltage" step="0.1" min="12" max="1000"></div>
+        <button class="save-btn" onclick="saveGroup(['battery_soc_sensor','battery_charge_switch','battery_discharge_switch','battery_standby_switch','battery_max_charge_w','battery_max_discharge_w','battery_min_soc','battery_max_soc','battery_max_charge_entity','battery_max_discharge_entity','battery_min_soc_entity','battery_max_soc_entity','battery_nominal_voltage'],'sg-bat')">Save</button>
       </div>
     </div>
 
@@ -1595,7 +1681,14 @@ const FIELD_UNITS = {
   battery_discharge_energy_sensor:['kWh','Wh','MWh'],
 };
 const SWITCH_FIELDS = ['battery_charge_switch','battery_discharge_switch','battery_standby_switch'];
-const COMBO_FIELDS  = [...Object.keys(FIELD_UNITS), ...SWITCH_FIELDS];
+// Numeric limits: sensors, but also the inverter's number / input_number entities
+const NUMBER_FIELDS = {
+  battery_max_charge_entity:    ['W','kW','A'],
+  battery_max_discharge_entity: ['W','kW','A'],
+  battery_min_soc_entity:       ['%'],
+  battery_max_soc_entity:       ['%'],
+};
+const COMBO_FIELDS  = [...Object.keys(FIELD_UNITS), ...SWITCH_FIELDS, ...Object.keys(NUMBER_FIELDS)];
 
 function shorten(val) { return val ? (val.split('.').slice(1).join('.')||val) : '—'; }
 
@@ -1604,11 +1697,16 @@ function setupCombo(fieldKey, allEntities, currentVal, isSwitch, wantedUnits) {
   const list  = document.getElementById('sl_'+fieldKey);
   if (!input || !list) return;
 
-  if (isSwitch === undefined || isSwitch === null) isSwitch = SWITCH_FIELDS.includes(fieldKey);
-  if (!wantedUnits) wantedUnits = FIELD_UNITS[fieldKey] || [];
+  if (isSwitch === undefined || isSwitch === null)
+    isSwitch = SWITCH_FIELDS.includes(fieldKey) ? true : (NUMBER_FIELDS[fieldKey] ? 'number' : false);
+  if (!wantedUnits) wantedUnits = FIELD_UNITS[fieldKey] || NUMBER_FIELDS[fieldKey] || [];
 
   let pool;
-  if (isSwitch === 'binary') {
+  if (isSwitch === 'number') {
+    const numeric = allEntities.filter(e => /^(sensor|number|input_number)[.]/.test(e.entity_id));
+    const pref = numeric.filter(e => wantedUnits.some(u => (e.unit||'').trim() === u));
+    pool = pref.length ? pref : numeric;
+  } else if (isSwitch === 'binary') {
     pool = allEntities.filter(e => e.entity_id.startsWith('binary_sensor.')||e.entity_id.startsWith('sensor.'));
   } else if (isSwitch) {
     pool = allEntities.filter(e => e.entity_id.startsWith('switch.')||e.entity_id.startsWith('input_boolean.'));
@@ -1696,10 +1794,19 @@ async function loadSettings() {
     const el = document.getElementById("s_"+key); if (el&&settingsRes[key]!=null) el.value = settingsRes[key];
     const v  = document.getElementById("v_"+key); if (v&&settingsRes[key]!=null)  v.textContent = fmt(settingsRes[key]);
   }
+  // Effective value, with a 🔗 when it follows an entity
+  const eff = settingsRes._effective_battery || {};
+  const effVal = (k, fixed, unit) => {
+    const linked = settingsRes['battery_' + k + '_entity'];
+    const v = eff[k + (k.startsWith('max_c') || k.startsWith('max_d') ? '_w' : '')] ?? settingsRes[fixed];
+    return (v != null ? Math.round(v) : '?') + unit + (linked ? ' 🔗' : '');
+  };
   const socRange  = document.getElementById("v_battery_soc_range");
-  if (socRange)  socRange.textContent  = (settingsRes.battery_min_soc??'?')+'% – '+(settingsRes.battery_max_soc??'?')+'%';
+  if (socRange)  socRange.textContent  = effVal('min_soc','battery_min_soc','%')+' – '+effVal('max_soc','battery_max_soc','%');
   const maxCharge = document.getElementById("v_battery_max_charge_w");
-  if (maxCharge) maxCharge.textContent = (settingsRes.battery_max_charge_w??'?')+' W / '+(settingsRes.battery_max_discharge_w??'?')+' W';
+  if (maxCharge) maxCharge.textContent = effVal('max_charge','battery_max_charge_w',' W')+' / '+effVal('max_discharge','battery_max_discharge_w',' W');
+  const voltEl = document.getElementById('s_battery_nominal_voltage');
+  if (voltEl && settingsRes.battery_nominal_voltage != null) voltEl.value = settingsRes.battery_nominal_voltage;
   const hystEl = document.getElementById("v_cheap_hysteresis");
   if (hystEl) hystEl.textContent = (settingsRes.cheap_hysteresis??'?')+' / '+(settingsRes.expensive_hysteresis??'?')+' €/kWh';
   const lookaheadEl = document.getElementById("v_cheap_lookahead_slots");
@@ -1762,7 +1869,7 @@ function toggleEdit(id) {
 async function saveGroup(keys, groupId) {
   const body = {};
   const intKeys   = ['battery_max_charge_w','battery_max_discharge_w','battery_min_soc','battery_max_soc','update_interval','cheap_lookahead_slots','panel_tilt','panel_azimuth'];
-  const floatKeys = ['cheap_threshold','expensive_threshold','cheap_hysteresis','expensive_hysteresis','tariff_a_consumption','tariff_b_consumption','tariff_a_injection','tariff_b_injection','latitude','longitude','panel_kwp','battery_capacity_kwh','battery_roundtrip_efficiency','battery_cycle_cost'];
+  const floatKeys = ['battery_nominal_voltage','cheap_threshold','expensive_threshold','cheap_hysteresis','expensive_hysteresis','tariff_a_consumption','tariff_b_consumption','tariff_a_injection','tariff_b_injection','latitude','longitude','panel_kwp','battery_capacity_kwh','battery_roundtrip_efficiency','battery_cycle_cost'];
   const boolKeys  = ['allow_battery_export'];
 for (const key of keys) {
     let val;
@@ -1772,7 +1879,9 @@ for (const key of keys) {
       const el = document.getElementById('s_'+key); if (!el) continue;
       val = el.value;
     }
-    if (val === '' || val === undefined) continue;
+    if (val === undefined) continue;
+    // An emptied entity picker clears the link; an empty number keeps the old value.
+    if (val === '' && !COMBO_FIELDS.includes(key)) continue;
     body[key] = intKeys.includes(key) ? parseInt(val) : floatKeys.includes(key) ? parseFloat(val)
               : boolKeys.includes(key) ? (val === 'true') : val;
   }

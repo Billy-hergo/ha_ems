@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.1
+
+### Added
+- **Limites de batterie liées à une entité** : puissance max de charge, de
+  décharge, SOC min et SOC max peuvent chacun suivre une entité Home Assistant
+  (`sensor`, `number` ou `input_number` — typiquement les réglages de
+  l'onduleur) au lieu d'une valeur fixe. Puissance en W, kW ou A (convertie
+  avec la tension batterie, 51,2 V par défaut). La valeur fixe sert de secours
+  si l'entité est indisponible, et une plage de SOC incohérente est ignorée.
+- Les valeurs effectives sont affichées dans la carte Batterie (🔗 = lue depuis
+  une entité) ; le plan 24 h est recalculé dès qu'elles changent.
+
+### Fixed
+- Un sélecteur d'entité vidé dans les paramètres efface bien le lien (avant,
+  le champ vide était ignoré et l'ancienne entité restait).
+
 ## 0.7.0
 
 ### Changed

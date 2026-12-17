@@ -2,7 +2,7 @@
 
 A Home Assistant add-on that optimizes solar self-consumption, battery cycling, and EV charging using a rule-based engine and real-time EPEX SPOT day-ahead prices. Everything is configured from a built-in ingress dashboard — no YAML required.
 
-![Version](https://img.shields.io/badge/version-0.7.0-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
+![Version](https://img.shields.io/badge/version-0.7.1-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
 
 ---
 
@@ -166,6 +166,10 @@ All sensors filtered to units W or kW.
 | Max discharge power | 3000 W | Power cap when discharging |
 | Min SOC | 10% | Never discharge below this |
 | Max SOC | 95% | Never charge above this |
+| ↳ follow entity (each of the 4 above) | — | Optional `sensor` / `number` / `input_number` (e.g. your inverter's own limits). When set and available, it replaces the fixed value; if it becomes unavailable, the fixed value is used. Power in W, kW or A |
+| Battery voltage | 51.2 V | Only used to convert limits given in A into W |
+
+The effective values are shown in the Battery card (🔗 = read from an entity) and re-read every cycle; when they change, the 24 h plan is rebuilt immediately.
 
 #### EV Fleet
 
