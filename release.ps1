@@ -35,7 +35,7 @@ if (Get-Command gh -ErrorAction SilentlyContinue) {
 } else {
     Write-Host ""
     Write-Host "gh CLI not found. Create the release manually:" -ForegroundColor Yellow
-    Write-Host "  https://github.com/glienart/ha_ems/releases/new?tag=$Tag"
+    Write-Host "  https://github.com/Billy-hergo/ha_ems/releases/new?tag=$Tag"
 }
 
 Write-Host "Done." -ForegroundColor Green

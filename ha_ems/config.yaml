@@ -2,7 +2,7 @@ name: "Home Energy Management System"
 description: "Solar, battery and EV charging optimizer with built-in dashboard"
 version: "0.7.0"
 slug: ha_ems
-url: "https://github.com/glienart/ha_ems"
+url: "https://github.com/Billy-hergo/ha_ems"
 init: false
 
 arch:
