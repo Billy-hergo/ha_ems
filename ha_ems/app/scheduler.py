@@ -40,6 +40,12 @@ HORIZON_HOURS = 24
 SOC_LEVELS = 200         # discretisation of the usable energy window
 _MIN_ACTION_KW = 0.05    # below this a battery power is treated as zero
 _INF = float("inf")
+# Smallest grid power a planned charge may draw. The battery is driven by
+# on/off switches, not a power setpoint: a 0.1 kW top-up from the grid cannot
+# be carried out as planned, so the planner charges from the grid with at
+# least this much or not at all (a solar charge draws nothing from the grid).
+MIN_GRID_CHARGE_KW = 0.2
+_GRID_EPS_KW = 1e-6
 
 
 @dataclass
@@ -186,6 +192,7 @@ def build_schedule(
         solar = s.solar_forecast_w / 1000.0
         base_net = load - solar
         deficit = max(0.0, base_net)
+        surplus = max(0.0, -base_net)
         buy = buys[t]
         sell = sells[t]
         max_up = int(battery_max_charge_kw * dt * eta / step + 1e-9)
@@ -208,6 +215,9 @@ def build_schedule(
                 delta = (j - k) * step
                 if delta >= 0:
                     p_bat = delta / (eta * dt)
+                    grid_part = p_bat - surplus
+                    if _GRID_EPS_KW < grid_part < MIN_GRID_CHARGE_KW:
+                        continue
                     wear = 0.0
                 else:
                     p_bat = delta * eta / dt          # negative: discharging
@@ -248,7 +258,9 @@ def build_schedule(
         if p_bat > 0:
             s.battery_action = "charge"
             from_solar = min(p_bat, max(0.0, -base_net))
-            s.grid_charge = p_bat - from_solar > 0.2
+            # Any grid share is a real grid charge (≥ MIN_GRID_CHARGE_KW, see
+            # the DP): flag it so it runs even without a live solar surplus.
+            s.grid_charge = p_bat - from_solar > _GRID_EPS_KW
             if s.grid_charge:
                 s.reason = f"Grid charge at {buy:.4f} €/kWh — cheaper than later use"
             else:

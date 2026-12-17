@@ -219,3 +219,42 @@ def test_ev_plan_waits_when_prices_do_not_reach_departure():
     buy = _prices(lambda h: 0.2, n=6)            # prices known until 06:00 only
     slots = _build(epex_buy_prices=buy)
     assert plan_ev_charging(slots, datetime(2026, 6, 17, 0, 0), 40, 80, 40, 7400, "07:00") is None
+
+
+def _grid_part_kw(s):
+    """Grid share of a planned battery charge (kW), solar surplus first."""
+    surplus = max(0.0, (s.solar_forecast_w - s.consumption_forecast_w) / 1000.0)
+    return max(0.0, s.battery_kw - surplus)
+
+
+def test_no_tiny_grid_charge_mislabelled_as_solar():
+    # Regression: a marginal night top-up of one SOC step (~0.19 kW, ~50 Wh)
+    # was planned at 03:00 with no sun, labelled "Store solar surplus" (grid
+    # share under the 0.2 kW flag threshold) and therefore never executed.
+    # A charge too small to run (the battery is driven by on/off switches) is
+    # not planned at all; any planned grid charge is flagged as such.
+    buy = _prices(lambda i: 0.17 if i == 12 else (0.30 if i == 32 else 0.19), minutes=15)
+    slots = _build(epex_buy_prices=buy, battery_soc_pct=10,
+                   consumption_forecast=_hourly(lambda h: 250))
+    for s in slots:
+        if s.battery_action != "charge":
+            continue
+        grid = _grid_part_kw(s)
+        assert grid >= scheduler.MIN_GRID_CHARGE_KW - 1e-6, s
+        assert s.grid_charge, s
+        assert not s.reason.startswith("Store solar"), s
+
+
+def test_grid_part_of_any_charge_is_zero_or_runnable():
+    # Mixed slots too: a solar charge never leans on a sliver of grid power.
+    solar = _hourly(lambda h: 900 if 10 <= h <= 14 else 0)
+    load = _hourly(lambda h: 400 if 17 <= h <= 21 else 250)
+    buy = _prices(lambda i: 0.17 if i < 24 else (0.26 if 68 <= i < 84 else 0.21), minutes=15)
+    slots = _build(epex_buy_prices=buy, solar_forecast=solar, consumption_forecast=load,
+                   battery_soc_pct=12, cycle_cost_eur_kwh=0.02)
+    for s in slots:
+        if s.battery_action != "charge":
+            continue
+        grid = _grid_part_kw(s)
+        assert grid < 1e-6 or grid >= scheduler.MIN_GRID_CHARGE_KW - 1e-6, s
+        assert s.grid_charge == (grid >= 1e-6), s

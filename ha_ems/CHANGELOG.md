@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2
+
+### Fixed
+- **Micro-charge réseau étiquetée « solaire »** : la nuit, le plan pouvait
+  prévoir une toute petite charge depuis le réseau (≈ 0,2 kW, quelques dizaines
+  de Wh) affichée « Store solar surplus » alors qu'il n'y a pas de soleil. Sous
+  le seuil de 0,2 kW elle n'était pas marquée comme charge réseau, donc jamais
+  exécutée en mode Auto. Le planificateur ne prévoit plus de charge réseau
+  inférieure à 0,2 kW (la batterie est pilotée par interrupteurs, pas par
+  consigne de puissance), et toute part réseau d'une charge est maintenant
+  signalée « Grid charge » et exécutée.
+
 ## 0.7.1
 
 ### Added
