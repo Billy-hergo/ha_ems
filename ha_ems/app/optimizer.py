@@ -33,7 +33,16 @@ MODE_CHEAP    = "cheap"
 MODE_OFF      = "off"
 MODE_MANUAL   = "manual"
 
+# Modes in which the user owns the battery and EV charger switches: the EMS
+# keeps measuring and publishing its sensors but never sends a switch command.
+HANDS_OFF_MODES = frozenset({MODE_MANUAL, MODE_OFF})
+
 _LOGGER = logging.getLogger(__name__)
+
+
+def ems_controls_switches(mode: str) -> bool:
+    """True if the EMS may command the battery / EV charger switches in `mode`."""
+    return mode not in HANDS_OFF_MODES
 
 EV_MIN_DWELL_S = 300        # keep an EV start/stop decision at least 5 min
 EV_SOLAR_KEEP_RATIO = 0.5   # keep solar charging while surplus ≥ 50 % of min power
@@ -134,6 +143,10 @@ class EmsOptimizer:
             self._decide_eco(snap, surplus, result)
         elif snap.mode == MODE_CHEAP:
             self._decide_cheap(snap, result)
+        elif snap.mode == MODE_MANUAL:
+            # Surplus / net power are still computed for display; the battery
+            # stays at the default "idle" and no EV decision is made.
+            result.reason = "Manual mode — EMS not controlling the battery or EV chargers"
 
         _LOGGER.debug(
             "EMS decision: battery=%s evs=%s surplus=%.0fW reason=%s",

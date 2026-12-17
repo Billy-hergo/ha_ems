@@ -22,7 +22,8 @@ from . import ha_client, settings as settings_module
 from .energy_html import ENERGY_HTML
 from .energy_log import EnergyLogger
 from .epex import fetch_prices, resolve_zone
-from .optimizer import EV_PRESENT_W, EmsOptimizer, EmsSnapshot, EvSnapshot, ev_load_w
+from .optimizer import (EV_PRESENT_W, EmsDecision, EmsOptimizer, EmsSnapshot, EvSnapshot,
+                        ems_controls_switches, ev_load_w)
 from .forecast import (fetch_solar_forecast, ConsumptionHistory, SolarCalibration, is_daylight,
                        solar_window, hourly_means_from_history)
 from .scheduler import build_schedule, current_scheduled_action, plan_ev_charging, plan_summary
@@ -413,6 +414,52 @@ def _meter_delta(role: str, current):
     return current - last
 
 
+async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: list,
+                         decided_mode: str) -> bool:
+    """Send the battery and EV charger switch commands for `decision`.
+
+    In MANUAL and OFF the user owns the switches: nothing is sent and False is
+    returned. Both the mode the decision was made in and the live mode are
+    checked, so a mode change in the middle of a cycle can never let a stale
+    decision overwrite what the user just set by hand.
+    """
+    if not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode)):
+        return False
+
+    bat = decision.battery
+    if s.battery_charge_switch:
+        if bat == "charge":
+            await ha_client.turn_on(s.battery_charge_switch)
+        elif bat in ("discharge", "standby", "idle"):
+            await ha_client.turn_off(s.battery_charge_switch)
+    if s.battery_discharge_switch:
+        if bat == "discharge":
+            await ha_client.turn_on(s.battery_discharge_switch)
+        elif bat in ("charge", "standby", "idle"):
+            await ha_client.turn_off(s.battery_discharge_switch)
+    if s.battery_standby_switch:
+        if bat == "standby":
+            await ha_client.turn_on(s.battery_standby_switch)
+        else:
+            await ha_client.turn_off(s.battery_standby_switch)
+
+    # Only send a command when the switch must change: re-sending on/off every
+    # cycle spams HA and some chargers/cars react badly to it.
+    sw_state = {ev.charger_switch: ev.switch_on for ev in ev_snapshots}
+    for ev_dec in decision.ev_decisions:
+        sw = ev_dec.get("charger_switch", "")
+        if not sw:
+            continue
+        want_on = ev_dec["decision"] == "charge"
+        if sw_state.get(sw) == want_on:
+            continue
+        if want_on:
+            await ha_client.turn_on(sw)
+        else:
+            await ha_client.turn_off(sw)
+    return True
+
+
 async def run_optimizer():
     global _last_state
     s = _settings
@@ -567,38 +614,8 @@ async def run_optimizer():
     )
 
     decision = _optimizer.decide(snap)
-
     bat = decision.battery
-    if s.battery_charge_switch:
-        if bat == "charge":
-            await ha_client.turn_on(s.battery_charge_switch)
-        elif bat in ("discharge", "standby", "idle"):
-            await ha_client.turn_off(s.battery_charge_switch)
-    if s.battery_discharge_switch:
-        if bat == "discharge":
-            await ha_client.turn_on(s.battery_discharge_switch)
-        elif bat in ("charge", "standby", "idle"):
-            await ha_client.turn_off(s.battery_discharge_switch)
-    if s.battery_standby_switch:
-        if bat == "standby":
-            await ha_client.turn_on(s.battery_standby_switch)
-        else:
-            await ha_client.turn_off(s.battery_standby_switch)
-
-    # Only send a command when the switch must change: re-sending on/off every
-    # cycle spams HA and some chargers/cars react badly to it.
-    sw_state = {ev.charger_switch: ev.switch_on for ev in ev_snapshots}
-    for ev_dec in decision.ev_decisions:
-        sw = ev_dec.get("charger_switch", "")
-        if not sw:
-            continue
-        want_on = ev_dec["decision"] == "charge"
-        if sw_state.get(sw) == want_on:
-            continue
-        if want_on:
-            await ha_client.turn_on(sw)
-        else:
-            await ha_client.turn_off(sw)
+    await apply_decision(s, decision, ev_snapshots, snap.mode)
 
     await ha_client.set_entity_state("sensor.ha_ems_mode", s.mode,
         {"friendly_name": "EMS Mode", "icon": "mdi:tune"})
