@@ -49,9 +49,13 @@ class EmsSettings:
     battery_min_soc_entity: str = ""
     battery_max_soc_entity: str = ""
     battery_nominal_voltage: float = 51.2
-    # User-requested forced charge, local ISO time ("" = none). Kept on disk so
+    # Action forced from the dashboard: "charge", "discharge", or "car" (EV
+    # charger), until a local ISO time. Kept on disk so
     # an add-on restart neither forgets it nor leaves the switch on for ever.
-    force_charge_until: str = ""
+    force_action: str = ""
+    force_until: str = ""
+    force_ev: str = ""                # "car": charger switch of the chosen EV
+    force_ev_started: bool = False    # did the button switch the charger on?
     evs: list = field(default_factory=list)
     tariff_sensor: str = ""
     tariff_a_consumption: float = 1.0

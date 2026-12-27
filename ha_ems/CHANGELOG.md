@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+- **Bouton « Charger [voiture] »** (un par véhicule) : charge la voiture tout de
+  suite, sans attendre le créneau prévu, dans tous les modes. S'arrête quand la
+  voiture atteint son SOC cible ou est débranchée, à l'heure choisie ou sur
+  demande. En Auto, l'EMS continue de gérer la batterie.
+- **Bouton « Forcer la décharge »** de la batterie, en modes Manuel et Arrêt.
+
+### Changed
+- « Forcer la charge » n'est plus affiché qu'en modes Manuel et Arrêt : dans les
+  autres modes, l'EMS gère déjà la batterie.
+
 ## 0.8.0
 
 ### Added
