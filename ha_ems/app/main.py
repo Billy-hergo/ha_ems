@@ -468,6 +468,11 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
     return True
 
 
+def ev_decision_entity(name: str) -> str:
+    safe_name = name.lower().replace(" ", "_").replace("-", "_")
+    return f"sensor.ha_ems_ev_{safe_name}_decision"
+
+
 async def run_optimizer():
     global _last_state
     s = _settings
@@ -635,9 +640,8 @@ async def run_optimizer():
         {"friendly_name": "EMS Last Reason"})
 
     for ev_snap, ev_dec in zip(ev_snapshots, decision.ev_decisions):
-        safe_name = ev_snap.name.lower().replace(" ", "_").replace("-", "_")
         await ha_client.set_entity_state(
-            f"sensor.ha_ems_ev_{safe_name}_decision", ev_dec["decision"],
+            ev_decision_entity(ev_snap.name), ev_dec["decision"],
             {"friendly_name": f"EMS {ev_snap.name} Decision", "icon": "mdi:car-electric",
              "reason": ev_dec.get("reason", "")})
 
@@ -673,9 +677,34 @@ async def run_optimizer():
     _LOGGER.info("EMS: %s", decision.reason)
 
 
+def history_entities(s: EmsSettings) -> dict:
+    """HA entity behind each figure of the dashboard (click → HA history)."""
+    out = {
+        "solar": s.solar_power_sensor,
+        "grid": s.grid_power_sensor,
+        "house": s.house_power_sensor,
+        "surplus": "sensor.ha_ems_solar_surplus",
+        "bat_soc": s.battery_soc_sensor,
+        "bat_power": s.battery_power_sensor,
+        "bat_decision": "sensor.ha_ems_battery_decision",
+        "reason": "sensor.ha_ems_reason",
+        "tariff": s.tariff_sensor,
+        "kwh_in": s.grid_import_energy_sensor,
+        "kwh_out": s.grid_export_energy_sensor,
+        "kwh_house": s.house_energy_sensor,
+        "kwh_solar": s.solar_energy_sensor,
+        "kwh_charge": s.battery_charge_energy_sensor,
+        "kwh_discharge": s.battery_discharge_energy_sensor,
+    }
+    for i, ev in enumerate(s.evs):
+        out[f"ev{i}_soc"] = ev.get("soc_sensor", "")
+        out[f"ev{i}_decision"] = ev_decision_entity(ev.get("name", "EV"))
+    return {k: v for k, v in out.items() if v}
+
+
 @app.get("/api/state")
 async def api_state():
-    return JSONResponse(_last_state)
+    return JSONResponse({**_last_state, "entities": history_entities(_settings)})
 
 
 @app.get("/chart.js")
@@ -963,6 +992,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .page{display:none}.page.active{display:block}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem;margin-bottom:1rem}
   .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1rem;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+  .has-hist{cursor:pointer}
+  .card.has-hist:hover,.reason-card.has-hist:hover{border-color:var(--accent)}
   .card-label{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:.25rem}
   .card-value{font-size:1.5rem;font-weight:700}
   .card-sub{font-size:.75rem;color:var(--muted);margin-top:.25rem}
@@ -1281,19 +1312,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
   <div class="section-title" data-i18n="live_readings">Live readings</div>
   <div class="grid">
-    <div class="card"><div class="card-label">Solar</div><div class="card-value" id="solar">--</div><div class="card-sub">W production</div></div>
-    <div class="card"><div class="card-label">Grid</div><div class="card-value" id="grid">--</div><div class="card-sub">W (+ import)</div></div>
-    <div class="card"><div class="card-label">Solar surplus</div><div class="card-value" id="surplus">--</div><div class="card-sub">W available</div></div>
-    <div class="card"><div class="card-label">Battery SOC</div><div class="card-value" id="batSoc">--</div><div class="card-sub">%</div></div>
+    <div class="card" data-hist="solar"><div class="card-label">Solar</div><div class="card-value" id="solar">--</div><div class="card-sub">W production</div></div>
+    <div class="card" data-hist="grid"><div class="card-label">Grid</div><div class="card-value" id="grid">--</div><div class="card-sub">W (+ import)</div></div>
+    <div class="card" data-hist="surplus"><div class="card-label">Solar surplus</div><div class="card-value" id="surplus">--</div><div class="card-sub">W available</div></div>
+    <div class="card" data-hist="bat_soc"><div class="card-label">Battery SOC</div><div class="card-value" id="batSoc">--</div><div class="card-sub">%</div></div>
     <div id="ev-soc-cards" style="display:contents"></div>
-    <div class="card"><div class="card-label">Buy price</div><div class="card-value" id="tariff">--</div><div class="card-sub" id="tariff-sell-sub">&#8364;/kWh</div></div>
+    <div class="card" data-hist="tariff"><div class="card-label">Buy price</div><div class="card-value" id="tariff">--</div><div class="card-sub" id="tariff-sell-sub">&#8364;/kWh</div></div>
   </div>
   <div class="section-title" data-i18n="decisions">Decisions</div>
   <div class="grid">
-    <div class="card"><div class="card-label">Battery</div><div id="batDecision"><span class="badge badge-gray">--</span></div></div>
+    <div class="card" data-hist="bat_decision"><div class="card-label">Battery</div><div id="batDecision"><span class="badge badge-gray">--</span></div></div>
     <div id="ev-decision-cards" style="display:contents"></div>
   </div>
-  <div class="reason-card"><div class="card-label" data-i18n="last_reason">Last decision reason</div><p id="reason">--</p></div>
+  <div class="reason-card" data-hist="reason"><div class="card-label" data-i18n="last_reason">Last decision reason</div><p id="reason">--</p></div>
   <!-- Flow + Chart -->
   <div class="flow-chart-grid">
     <div class="card">
@@ -1301,13 +1332,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="ha-e-wrap" style="height:320px">
         <div class="ha-e-node solar">
           <span class="ha-e-label">Solar</span>
-          <div class="ha-e-circle c-solar">
+          <div class="ha-e-circle c-solar" data-hist="solar">
             <svg viewBox="0 0 24 24" width="22" height="22"><path fill="#ff9800" d="M11.45,2V5.55L15,3.77L11.45,2M10.45,8L8,10.46L11.75,11.71L10.45,8M2,11.45L3.77,15L5.55,11.45H2M10,2H2V10C2.57,10.17 3.17,10.25 3.77,10.25C7.35,10.26 10.26,7.35 10.27,3.75C10.26,3.16 10.17,2.57 10,2M17,22V16H14L19,7V13H22L17,22Z"/></svg>
             <span class="ha-e-val" id="ev-solar">-- W</span>
           </div>
         </div>
         <div class="ha-e-node grid">
-          <div class="ha-e-circle c-grid">
+          <div class="ha-e-circle c-grid" data-hist="grid">
             <svg viewBox="0 0 24 24" width="22" height="22"><path fill="#488fc2" d="M8.28,5.45L6.5,4.55L7.76,2H16.23L17.5,4.55L15.72,5.44L15,4H9L8.28,5.45M18.62,8H14.09L13.3,5H10.7L9.91,8H5.38L4.1,10.55L5.89,11.44L6.62,10H17.38L18.1,11.45L19.89,10.56L18.62,8M17.77,22H15.7L15.46,21.1L12,15.9L8.53,21.1L8.3,22H6.23L9.12,11H11.19L10.83,12.35L12,14.1L13.16,12.35L12.81,11H14.88L17.77,22M11.4,15L10.5,13.65L9.32,18.13L11.4,15M14.68,18.12L13.5,13.64L12.6,15L14.68,18.12Z"/></svg>
             <span class="ha-e-val" id="ev-grid">-- W</span>
             <span class="ha-e-sub" id="ev-grid-dir">--</span>
@@ -1315,17 +1346,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span class="ha-e-label">Grid</span>
         </div>
         <div class="ha-e-node home">
-          <div class="ha-e-circle c-home">
+          <div class="ha-e-circle c-home" data-hist="house">
             <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z"/></svg>
             <span class="ha-e-val" id="ev-home">-- W</span>
           </div>
           <span class="ha-e-label">Home</span>
         </div>
         <div class="ha-e-node battery">
-          <div class="ha-e-circle c-battery">
+          <div class="ha-e-circle c-battery" data-hist="bat_soc">
             <svg viewBox="0 0 24 24" width="20" height="20"><path fill="#4db6ac" d="M16.67,4H15V2H9V4H7.33A1.33,1.33 0 0,0 6,5.33V20.67C6,21.4 6.6,22 7.33,22H16.67A1.33,1.33 0 0,0 18,20.67V5.33C18,4.6 17.4,4 16.67,4Z"/></svg>
             <span class="ha-e-val" id="ev-bat">-- %</span>
-            <span class="ha-e-sub" id="ev-bat-dec">--</span>
+            <span class="ha-e-sub" id="ev-bat-dec" data-hist="bat_power">--</span>
           </div>
           <span class="ha-e-label">Battery</span>
         </div>
@@ -1362,10 +1393,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div id="page-consumption" class="page">
   <!-- Period totals (kWh) for the selected day/month/year -->
   <div class="grid" style="margin-bottom:.75rem">
-    <div class="card"><div class="card-label" style="color:#488fc2" data-i18n="cs_grid">Grid</div><div class="card-value" id="cs-grid">--</div><div class="card-sub" id="cs-grid-sub">&#8593; --</div></div>
-    <div class="card"><div class="card-label" style="color:var(--accent)" data-i18n="cs_house">House</div><div class="card-value" id="cs-house">--</div><div class="card-sub" data-i18n="cs_consumed">consumed</div></div>
-    <div class="card"><div class="card-label" style="color:#ff9800" data-i18n="cs_solar">Solar</div><div class="card-value" id="cs-solar">--</div><div class="card-sub" data-i18n="cs_produced">produced</div></div>
-    <div class="card"><div class="card-label" style="color:#4db6ac" data-i18n="cs_battery">Battery</div><div class="card-value" id="cs-battery">--</div><div class="card-sub" id="cs-battery-sub">&#8593; --</div></div>
+    <div class="card" data-hist="kwh_in"><div class="card-label" style="color:#488fc2" data-i18n="cs_grid">Grid</div><div class="card-value" id="cs-grid">--</div><div class="card-sub" id="cs-grid-sub" data-hist="kwh_out">&#8593; --</div></div>
+    <div class="card" data-hist="kwh_house"><div class="card-label" style="color:var(--accent)" data-i18n="cs_house">House</div><div class="card-value" id="cs-house">--</div><div class="card-sub" data-i18n="cs_consumed">consumed</div></div>
+    <div class="card" data-hist="kwh_solar"><div class="card-label" style="color:#ff9800" data-i18n="cs_solar">Solar</div><div class="card-value" id="cs-solar">--</div><div class="card-sub" data-i18n="cs_produced">produced</div></div>
+    <div class="card" data-hist="kwh_charge"><div class="card-label" style="color:#4db6ac" data-i18n="cs_battery">Battery</div><div class="card-value" id="cs-battery">--</div><div class="card-sub" id="cs-battery-sub" data-hist="kwh_discharge">&#8593; --</div></div>
   </div>
   <!-- Period cost totals (€) for the selected day/month/year -->
   <div class="grid" style="margin-bottom:.75rem">
@@ -1611,6 +1642,31 @@ function badge(val, map) {
 const BAT_MAP = {charge:{cls:"green",label:"Charging"},discharge:{cls:"yellow",label:"Discharging"},standby:{cls:"blue",label:"Standby"},idle:{cls:"gray",label:"Idle"}};
 const EV_MAP  = {charge:{cls:"green",label:"Charging"},pause:{cls:"gray",label:"Paused"}};
 
+// Click a figure → Home Assistant's own "more info" dialog (history graph).
+// The dashboard runs in a same-origin Ingress iframe, so the event can be sent
+// to the HA frontend; opened outside HA, fall back to its History page.
+let _histEntities = {};
+function markHistory(entities) {
+  _histEntities = entities;
+  document.querySelectorAll('[data-hist]').forEach(el =>
+    el.classList.toggle('has-hist', !!entities[el.dataset.hist]));
+}
+function openHistory(entityId) {
+  try {
+    const ha = window.parent !== window && window.parent.document.querySelector('home-assistant');
+    if (ha) {
+      ha.dispatchEvent(new window.parent.CustomEvent('hass-more-info',
+        {bubbles:true, composed:true, detail:{entityId:entityId}}));
+      return;
+    }
+  } catch(e) {}
+  window.open('/history?entity_id='+encodeURIComponent(entityId), '_blank');
+}
+document.addEventListener('click', ev => {
+  const el = ev.target.closest('.has-hist');
+  if (el) openHistory(_histEntities[el.dataset.hist]);
+});
+
 async function refresh() {
   try {
     const d = await fetch(BASE+"/api/state").then(r=>r.json());
@@ -1627,6 +1683,7 @@ async function refresh() {
     document.getElementById("updated").textContent = "Updated: "+(d.updated_at||"--");
     document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b.dataset.mode===d.mode));
     updateFlow(d);
+    markHistory(d.entities || {});
   } catch(e) { console.error(e); }
 }
 
@@ -2010,14 +2067,14 @@ function renderEvCards(evs) {
   const decEl = document.getElementById('ev-decision-cards');
   if (!socEl || !decEl) return;
   if (!evs.length) { socEl.innerHTML = ''; decEl.innerHTML = ''; return; }
-  socEl.innerHTML = evs.map(function(ev) {
-    return '<div class="card"><div class="card-label">'+ev.name+'</div>'
+  socEl.innerHTML = evs.map(function(ev, i) {
+    return '<div class="card" data-hist="ev'+i+'_soc"><div class="card-label">'+ev.name+'</div>'
       +'<div class="card-value">'+(ev.soc!=null ? ev.soc+'%' : '--')+'</div>'
       +'<div class="card-sub">'+(ev.connected ? 'Connected' : 'Disconnected')
       +(ev.power_w != null && ev.power_w > 0 ? ' · ' + (ev.power_w/1000).toFixed(1) + ' kW' : '')+'</div></div>';
   }).join('');
-  decEl.innerHTML = evs.map(function(ev) {
-    return '<div class="card"><div class="card-label">'+ev.name+'</div>'
+  decEl.innerHTML = evs.map(function(ev, i) {
+    return '<div class="card" data-hist="ev'+i+'_decision"><div class="card-label">'+ev.name+'</div>'
       +'<div>'+badge(ev.decision, EV_MAP)+'</div>'
       +(ev.reason ? '<div class="card-sub">'+ev.reason+'</div>' : '')+'</div>';
   }).join('');

@@ -2,6 +2,11 @@
 
 ## 0.7.3
 
+### Added
+- **Historique en un clic** : cliquer sur un chiffre du tableau de bord (solaire,
+  réseau, maison, batterie, véhicules, compteurs kWh, décisions) ouvre la
+  fenêtre d'historique de Home Assistant pour l'entité correspondante.
+
 ### Fixed
 - **Charge forcée coupée à chaque cycle (Solis)** : l'EMS allumait « RC Force
   Battery Charge » puis éteignait « RC Force Battery Discharge ». Ces deux

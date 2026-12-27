@@ -201,3 +201,13 @@ def test_forced_mode_transitions_on_shared_register(solis):
     assert solis["apply"]("discharge") == 2
     assert solis["apply"]("charge") == 1
     assert solis["apply"]("idle") == 0
+
+
+def test_history_entities_only_lists_configured_ones():
+    s = EmsSettings(battery_soc_sensor="sensor.soc", solar_power_sensor="",
+                    evs=[{"name": "My Car", "soc_sensor": "sensor.car"}])
+    ents = main.history_entities(s)
+    assert ents["bat_soc"] == "sensor.soc"
+    assert ents["ev0_soc"] == "sensor.car"
+    assert ents["ev0_decision"] == "sensor.ha_ems_ev_my_car_decision"
+    assert "solar" not in ents
