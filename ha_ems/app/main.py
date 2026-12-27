@@ -8,7 +8,6 @@ import asyncio
 import httpx
 import json
 import logging
-import time
 import os
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -449,9 +448,7 @@ async def _apply_battery(s: EmsSettings, action: str) -> None:
 
 
 FORCE_MAX_MIN = 12 * 60                 # "until done" still ends one day
-FORCE_CAR_IDLE_S = 300                  # car drawing nothing for that long = finished
 _switch_lock = asyncio.Lock()           # one writer at a time on the battery switches
-_force_idle_since: Optional[float] = None
 
 
 def forced_action(s: EmsSettings) -> str:
@@ -465,27 +462,16 @@ def forced_action(s: EmsSettings) -> str:
 
 
 def force_finished(s: EmsSettings, bat_soc: float, lim: dict, evs: list) -> bool:
-    """Should the forced action stop (time, battery limits, car done)?"""
-    global _force_idle_since
+    """Should the forced action stop (time, battery limit, car done)?"""
     action = forced_action(s)
     if not action:
         return True
     if action == "charge":
         return bat_soc >= lim["max_soc"]
-    if bat_soc <= lim["min_soc"]:
-        return True
-    if action == "car":
-        ev = next((e for e in evs if e.charger_switch == s.force_ev), None)
-        if ev is None or not ev.connected or (ev.soc_pct is not None and ev.soc_pct >= ev.target_soc):
-            return True
-        # Without a load the forced discharge would go to the grid.
-        if ev.power_w is None or ev.power_w >= EV_PRESENT_W:
-            _force_idle_since = None
-        elif _force_idle_since is None:
-            _force_idle_since = time.monotonic()
-        elif time.monotonic() - _force_idle_since >= FORCE_CAR_IDLE_S:
-            return True
-    return False
+    if action == "discharge":
+        return bat_soc <= lim["min_soc"]
+    ev = next((e for e in evs if e.charger_switch == s.force_ev), None)
+    return ev is None or not ev.connected or (ev.soc_pct is not None and ev.soc_pct >= ev.target_soc)
 
 
 async def end_force(s: EmsSettings) -> None:
@@ -495,18 +481,17 @@ async def end_force(s: EmsSettings) -> None:
     to avoid an off/on flap); in MANUAL and OFF nobody else would turn off what
     the button turned on.
     """
-    global _force_idle_since
     async with _switch_lock:
         if not s.force_until:
             return
         action, car, started = s.force_action, s.force_ev, s.force_ev_started
         s.force_action = s.force_until = s.force_ev = ""
         s.force_ev_started = False
-        _force_idle_since = None
         settings_module.save_runtime(s)
-        _rc_keepalive.reset()
-        sw = s.battery_charge_switch if action == "charge" else s.battery_discharge_switch
+        sw = {"charge": s.battery_charge_switch,
+              "discharge": s.battery_discharge_switch}.get(action)
         if sw:
+            _rc_keepalive.reset()
             await ha_client.turn_off(sw)
         if car and started and not ems_controls_switches(s.mode):
             await ha_client.turn_off(car)
@@ -521,17 +506,20 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
     checked, so a mode change in the middle of a cycle can never let a stale
     decision overwrite what the user just set by hand.
 
-    `forced`: the action the user asked for with a dashboard button; the battery
-    (and, for "car", the chosen charger only) is then driven in every mode.
+    `forced`: the action the user asked for with a dashboard button; it is applied
+    in every mode, but in MANUAL / OFF it only touches the battery ("charge",
+    "discharge") or the chosen charger ("car"), nothing else.
     """
     hands_off = not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode))
     async with _switch_lock:
         if forced != forced_action(s):
             return False                    # started or stopped during this cycle
-        if hands_off and not forced:
+        if hands_off and forced not in ("charge", "discharge"):
             _rc_keepalive.reset()
-            return False
-        await _apply_battery(s, decision.battery)
+            if not forced:
+                return False
+        else:
+            await _apply_battery(s, decision.battery)
 
     # Only send a command when the switch must change: re-sending on/off every
     # cycle spams HA and some chargers/cars react badly to it.
@@ -553,6 +541,26 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
 def ev_decision_entity(name: str) -> str:
     safe_name = name.lower().replace(" ", "_").replace("-", "_")
     return f"sensor.ha_ems_ev_{safe_name}_decision"
+
+
+def _force_car(s: EmsSettings, snap: EmsSnapshot, decision: EmsDecision, evs: list) -> None:
+    """Charge the chosen car now; the battery keeps following the EMS decision."""
+    ev = next(e for e in evs if e.charger_switch == s.force_ev)
+    decision.ev_decisions = [
+        d for d in decision.ev_decisions if d["charger_switch"] != s.force_ev
+    ] + [{"name": ev.name, "charger_switch": ev.charger_switch, "decision": "charge",
+          "reason": f"requested, until {s.force_until[11:16]} at the latest"}]
+    if decision.battery == "discharge":
+        # Same rule as for planned EV charging: don't force-empty the battery into the car.
+        decision.battery = "standby"
+    elif (decision.battery == "charge" and snap.battery_soc_pct >= snap.battery_min_soc
+          and (snap.mode == "eco" or (snap.scheduled_battery and not snap.scheduled_grid_charge))):
+        # A battery charge meant for solar only: the car now takes that solar,
+        # and forcing the charge would buy from the grid instead.
+        car_w = ev.power_w if ev.power_w and ev.power_w > EV_PRESENT_W else ev.max_charge_w
+        if decision.solar_surplus_w - car_w <= 200:
+            decision.battery = "idle"
+    decision.reason = f"{ev.name} charging on request · {decision.reason}"
 
 
 async def run_optimizer():
@@ -712,17 +720,11 @@ async def run_optimizer():
     if s.force_until and force_finished(s, bat_soc, lim, ev_snapshots):
         await end_force(s)
     forced = forced_action(s)
-    if forced:
-        decision.battery = "charge" if forced == "charge" else "discharge"
-        what = {"charge": "Forced charge", "discharge": "Forced discharge",
-                "car": "Battery to car"}[forced]
-        decision.reason = f"{what} until {s.force_until[11:16]}"
-    if forced == "car":
-        decision.ev_decisions = [
-            d for d in decision.ev_decisions if d["charger_switch"] != s.force_ev
-        ] + [{"name": e.name, "charger_switch": e.charger_switch, "decision": "charge",
-              "reason": "forced from the home battery"}
-             for e in ev_snapshots if e.charger_switch == s.force_ev]
+    if forced in ("charge", "discharge"):
+        decision.battery = forced
+        decision.reason = f"Forced {forced} until {s.force_until[11:16]}"
+    elif forced == "car":
+        _force_car(s, snap, decision, ev_snapshots)
     bat = decision.battery
     await apply_decision(s, decision, ev_snapshots, snap.mode, forced)
 
@@ -1049,21 +1051,23 @@ async def api_force(body: ForceRequest):
         return JSONResponse({"ok": True})
     if body.action not in ("charge", "discharge", "car") or not 1 <= body.minutes <= FORCE_MAX_MIN:
         return refuse("invalid")
-    if not (s.battery_charge_switch if body.action == "charge" else s.battery_discharge_switch):
-        return refuse("no_switch")
     car = ""
     if body.action == "car":
         car = s.evs[body.ev].get("charger_switch", "") if 0 <= body.ev < len(s.evs) else ""
         if not car:
             return refuse("no_switch")
-    lim = await refresh_battery_limits()
-    soc = await ha_client.get_float(s.battery_soc_sensor, default=-1.0)
-    if soc < 0:
-        return refuse("no_soc")
-    if body.action == "charge" and soc >= lim["max_soc"]:
-        return refuse("battery_full")
-    if body.action != "charge" and soc <= lim["min_soc"]:
-        return refuse("battery_empty")
+    else:
+        charge = body.action == "charge"
+        if not (s.battery_charge_switch if charge else s.battery_discharge_switch):
+            return refuse("no_switch")
+        lim = await refresh_battery_limits()
+        soc = await ha_client.get_float(s.battery_soc_sensor, default=-1.0)
+        if soc < 0:
+            return refuse("no_soc")
+        if charge and soc >= lim["max_soc"]:
+            return refuse("battery_full")
+        if not charge and soc <= lim["min_soc"]:
+            return refuse("battery_empty")
 
     await end_force(s)
     started = bool(car) and not await ha_client.get_bool(car)
@@ -1463,9 +1467,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="mode-bar" style="align-items:center">
     <span id="forceBtns" style="display:contents"></span>
     <select class="mode-btn" id="forceMin" aria-label="Duration">
-      <option value="30">30 min</option><option value="60" selected>1 h</option>
+      <option value="30">30 min</option><option value="60">1 h</option>
       <option value="120">2 h</option><option value="180">3 h</option>
-      <option value="720" data-i18n="force_full">Until done</option>
+      <option value="720" selected data-i18n="force_full">Until done</option>
     </select>
     <span id="forceMsg" style="font-size:.8rem;color:var(--muted)"></span>
   </div>
@@ -1730,8 +1734,8 @@ const BASE = window.location.pathname.replace(/[\/]+$/, "");
 // ── i18n: follow Home Assistant's language when possible (en + fr provided, extensible) ──
 const I18N = {
   en: { tab_live:'Live', tab_consumption:'Consumption', tab_analysis:'Analysis',
-        force_charge:'Force charge', force_discharge:'Force discharge', force_car:'Battery →', force_stop:'Stop',
-        force_on_charge:'Charging until', force_on_discharge:'Discharging until', force_on_car:'Battery to car until',
+        force_charge:'Force charge', force_discharge:'Force discharge', force_car:'Charge', force_stop:'Stop',
+        force_on_charge:'Charging until', force_on_discharge:'Discharging until', force_on_car:'Car charging, until done or',
         force_full:'Until done', force_no_switch:'Set the battery and charger switches in Settings first', force_no_soc:'Battery SOC unavailable',
         force_battery_full:'Battery already full', force_battery_empty:'Battery already at minimum SOC', force_car_not_ready:'Car not plugged in or already charged', force_error:'Command failed',
         mode:'Mode', live_readings:'Live readings', decisions:'Decisions', last_reason:'Last decision reason',
@@ -1751,8 +1755,8 @@ const I18N = {
         cs_revenue:'Revenue', cs_cost:'Expenses', cs_net:'Total', cs_exported_rev:'exported', cs_imported_cost:'imported', cs_net_sub:'net cost', cs_net_credit:'net credit', now:'Now',
         bars:'bars', error:'Error', real_vs_fc:'Real vs Forecast', real_solar:'Solar (actual)', real_conso:'Consumption (actual)' },
   fr: { tab_live:'Live', tab_consumption:'Consommation', tab_analysis:'Analyse',
-        force_charge:'Forcer la charge', force_discharge:'Forcer la décharge', force_car:'Batterie →', force_stop:'Arrêter',
-        force_on_charge:"Charge jusqu'à", force_on_discharge:"Décharge jusqu'à", force_on_car:"Batterie vers voiture jusqu'à",
+        force_charge:'Forcer la charge', force_discharge:'Forcer la décharge', force_car:'Charger', force_stop:'Arrêter',
+        force_on_charge:"Charge jusqu'à", force_on_discharge:"Décharge jusqu'à", force_on_car:'Voiture en charge, au plus tard',
         force_full:"Jusqu'au bout", force_no_switch:"Configurez d'abord les interrupteurs de la batterie et de la borne", force_no_soc:'SOC de la batterie indisponible',
         force_battery_full:'Batterie déjà pleine', force_battery_empty:'Batterie déjà au SOC minimum', force_car_not_ready:'Voiture non branchée ou déjà chargée', force_error:'Échec de la commande',
         mode:'Mode', live_readings:'Mesures en direct', decisions:'Décisions', last_reason:'Dernière décision',
@@ -1838,8 +1842,10 @@ let _forceErr = '', _forceBusy = false;
 function renderForce(d) {
   const box = document.getElementById('forceBtns');
   const defs = d.force ? [['⚡ '+t('force_stop'), 'stop', 0]]
-    : [['⚡ '+t('force_charge'), 'charge', 0], ['🔋 '+t('force_discharge'), 'discharge', 0]]
-      .concat((d.force_evs||[]).map(e => ['🚗 '+t('force_car')+' '+e.name, 'car', e.id]));
+    : (d.force_evs||[]).map(e => ['🚗 '+t('force_car')+' '+e.name, 'car', e.id])
+      // In the automatic modes the EMS already runs the battery.
+      .concat(d.mode === 'manual' || d.mode === 'off'
+        ? [['⚡ '+t('force_charge'), 'charge', 0], ['🔋 '+t('force_discharge'), 'discharge', 0]] : []);
   box.replaceChildren(...defs.map(([label, action, ev]) => {
     const b = document.createElement('button');
     b.className = 'mode-btn' + (d.force ? ' active' : '');
@@ -1849,7 +1855,7 @@ function renderForce(d) {
     b.onclick = () => sendForce(action, ev);
     return b;
   }));
-  document.getElementById('forceMin').style.display = d.force ? 'none' : '';
+  document.getElementById('forceMin').style.display = d.force || !defs.length ? 'none' : '';
   document.getElementById('forceMsg').textContent = d.force
     ? t('force_on_'+d.force)+' '+(d.force_until||'').slice(11,16) : _forceErr;
 }

@@ -3,12 +3,15 @@
 ## 0.9.0
 
 ### Added
-- **Bouton « Batterie → voiture »** (un par véhicule) : décharge la batterie de
-  la maison et allume la borne en un clic, dans tous les modes. S'arrête au SOC
-  min de la batterie, quand la voiture est chargée, débranchée ou ne consomme
-  plus depuis 5 minutes, à l'heure prévue ou sur demande.
-- **Bouton « Forcer la décharge »** de la batterie, jusqu'au SOC min ou à
-  l'heure prévue. L'excédent non consommé par la maison part sur le réseau.
+- **Bouton « Charger [voiture] »** (un par véhicule) : charge la voiture tout de
+  suite, sans attendre le créneau prévu, dans tous les modes. S'arrête quand la
+  voiture atteint son SOC cible ou est débranchée, à l'heure choisie ou sur
+  demande. En Auto, l'EMS continue de gérer la batterie.
+- **Bouton « Forcer la décharge »** de la batterie, en modes Manuel et Arrêt.
+
+### Changed
+- « Forcer la charge » n'est plus affiché qu'en modes Manuel et Arrêt : dans les
+  autres modes, l'EMS gère déjà la batterie.
 
 ## 0.8.0
 

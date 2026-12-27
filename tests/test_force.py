@@ -123,7 +123,7 @@ def test_decision_from_before_the_click_is_dropped(home):
     assert home.calls == []
 
 
-# ── Discharge, and battery → car ─────────────────────────────────────────────
+# ── Discharge, and "charge the car now" ──────────────────────────────────────
 
 CAR2 = "switch.car2"
 EVS = [{"name": "Other", "charger_switch": CAR},
@@ -152,39 +152,43 @@ def test_force_discharge_stops_at_min_soc(home, mode):
     assert press(60, "discharge") == 400
 
 
-@pytest.mark.parametrize("mode", ["auto", "eco", "manual", "off"])
-def test_battery_to_car_drives_both_and_only_that_car(car, mode):
+@pytest.mark.parametrize("mode", ["auto", "eco", "cheap", "manual", "off"])
+def test_car_charges_now_without_forcing_the_battery(car, mode):
     car(mode, evs=EVS)
     assert to_car() == 200
     cycle()
-    assert (car.st[DIS], car.st[CAR2]) == ("on", "on")
+    assert car.st[CAR2] == "on" and car.st[DIS] == "off"
     assert [(e["name"], e["decision"]) for e in main._last_state["evs"]][-1] == ("Car", "charge")
     if mode in ("manual", "off"):
-        assert not [c for c in car.calls if c[1] == CAR]
+        assert {c[1] for c in car.calls} == {CAR2}     # nothing else touched
     assert press(0) == 200
-    assert car.st[DIS] == "off"
     if mode in ("manual", "off"):
         assert car.st[CAR2] == "off"
 
 
-@pytest.mark.parametrize("eid,val", [("sensor.car", "80"), ("binary_sensor.plug", "off"), ("sensor.soc", "10")])
-def test_battery_to_car_ends_when_done(car, eid, val):
+@pytest.mark.parametrize("eid,val", [("sensor.car", "80"), ("binary_sensor.plug", "off")])
+def test_car_charge_ends_when_done(car, eid, val):
     s = car("manual", evs=EVS)
     to_car()
     car.st[eid] = val
     cycle()
-    assert (car.st[DIS], car.st[CAR2], s.force_action) == ("off", "off", "")
+    assert (car.st[CAR2], s.force_action) == ("off", "")
     assert to_car() == 400
 
 
-def test_battery_to_car_ends_when_the_car_draws_nothing(car):
-    s = car("manual", evs=EVS)
-    car.st["sensor.car_w"] = "0"
-    to_car()
-    s_action = s.force_action
-    main._force_idle_since -= main.FORCE_CAR_IDLE_S
-    cycle()
-    assert s_action == "car" and s.force_action == "" and car.st[DIS] == "off"
+@pytest.mark.parametrize("planned,grid,surplus,expected", [
+    ("discharge", False, 0, "standby"),      # don't force the battery into the car
+    ("charge", False, 3000, "idle"),         # the car takes the solar
+    ("charge", False, 9000, "charge"),       # enough solar for both
+    ("charge", True, 0, "charge"),           # planned cheap grid charge goes on
+])
+def test_battery_while_the_car_charges_on_request(planned, grid, surplus, expected):
+    s = EmsSettings(force_ev=CAR2, force_until="2030-01-01T10:00:00")
+    ev = main.EvSnapshot(name="Car", charger_switch=CAR2, power_w=5000)
+    snap = main.EmsSnapshot(scheduled_battery=planned, scheduled_grid_charge=grid)
+    d = EmsDecision(battery=planned, solar_surplus_w=surplus)
+    main._force_car(s, snap, d, [ev])
+    assert d.battery == expected
 
 
 def test_charger_the_user_had_on_stays_on(car):
@@ -192,7 +196,7 @@ def test_charger_the_user_had_on_stays_on(car):
     car.st[CAR2] = "on"
     to_car()
     press(0)
-    assert car.st[CAR2] == "on" and car.st[DIS] == "off"
+    assert car.st[CAR2] == "on"
 
 
 def test_dashboard_page_can_be_served():
