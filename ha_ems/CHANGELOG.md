@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+- **Bouton « Batterie → voiture »** (un par véhicule) : décharge la batterie de
+  la maison et allume la borne en un clic, dans tous les modes. S'arrête au SOC
+  min de la batterie, quand la voiture est chargée, débranchée ou ne consomme
+  plus depuis 5 minutes, à l'heure prévue ou sur demande.
+- **Bouton « Forcer la décharge »** de la batterie, jusqu'au SOC min ou à
+  l'heure prévue. L'excédent non consommé par la maison part sur le réseau.
+
 ## 0.8.0
 
 ### Added
