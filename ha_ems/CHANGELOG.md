@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.4
+
+### Added
+- **Rafraîchissement automatique du « RC Timeout » (Solis)** : l'onduleur annule
+  seul une charge ou décharge forcée après 5 minutes par défaut. Tant que l'EMS
+  veut la maintenir, il réécrit la commande (registre 43135) avant l'échéance,
+  toutes les 3 minutes environ. Si l'EMS s'arrête, l'onduleur reprend
+  donc son fonctionnement normal. Détection automatique de l'intégration
+  `solis_modbus` ; désactivé avec plusieurs onduleurs et en modes Manuel et
+  Arrêt. L'intervalle de mise à jour doit rester inférieur à 4 minutes.
+
 ## 0.7.3
 
 ### Added

@@ -28,12 +28,14 @@ from .forecast import (fetch_solar_forecast, ConsumptionHistory, SolarCalibratio
                        solar_window, hourly_means_from_history)
 from .scheduler import build_schedule, current_scheduled_action, plan_ev_charging, plan_summary
 from .settings import EmsSettings
+from .solis import KeepAlive
 
 logging.basicConfig(level=logging.INFO)
 _LOGGER = logging.getLogger(__name__)
 
 _settings: EmsSettings = settings_module.load()
 _optimizer = EmsOptimizer()
+_rc_keepalive = KeepAlive()
 _last_state: dict = {}
 _loop_task: Optional[asyncio.Task] = None
 _epex_data: dict = {}
@@ -433,8 +435,16 @@ async def _apply_battery(s: EmsSettings, action: str) -> None:
         # Unknown / unavailable: switch it off to be safe.
         if data is None or str(data.get("state", "")).lower() != "off":
             await ha_client.turn_off(sw)
-    if wanted:
-        await ha_client.turn_on(wanted)
+    if not wanted:
+        _rc_keepalive.reset()
+        return
+    data = await ha_client.get_state(wanted)
+    already_on = str((data or {}).get("state", "")).lower() == "on"
+    await ha_client.turn_on(wanted)
+    if already_on:
+        await _rc_keepalive.refresh(wanted, s.update_interval)
+    else:
+        await _rc_keepalive.started(wanted)
 
 
 async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: list,
@@ -447,6 +457,7 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
     decision overwrite what the user just set by hand.
     """
     if not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode)):
+        _rc_keepalive.reset()
         return False
 
     await _apply_battery(s, decision.battery)
