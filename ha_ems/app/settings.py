@@ -49,6 +49,9 @@ class EmsSettings:
     battery_min_soc_entity: str = ""
     battery_max_soc_entity: str = ""
     battery_nominal_voltage: float = 51.2
+    # User-requested forced charge, local ISO time ("" = none). Kept on disk so
+    # an add-on restart neither forgets it nor leaves the switch on for ever.
+    force_charge_until: str = ""
     evs: list = field(default_factory=list)
     tariff_sensor: str = ""
     tariff_a_consumption: float = 1.0

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+- **Bouton « Forcer la charge »** sur l'onglet Live : 30 min, 1 h, 2 h, 3 h ou
+  jusqu'à batterie pleine (12 h maximum). Fonctionne dans tous les modes, y
+  compris Manuel et Arrêt. La charge s'arrête à l'heure prévue, au SOC max, en
+  recliquant ou en changeant de mode, puis l'EMS reprend le mode choisi. Elle
+  survit à un redémarrage de l'add-on.
+
 ## 0.7.4
 
 ### Added
