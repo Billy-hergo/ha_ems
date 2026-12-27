@@ -89,6 +89,20 @@ async def call_service(domain: str, service: str, data: dict) -> bool:
         return False
 
 
+async def render_template(template: str) -> Optional[str]:
+    """Render a Jinja template in HA. Returns None on error."""
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(f"{HA_API}/template", headers=_headers(),
+                                  json={"template": template})
+            if r.status_code == 200:
+                return r.text
+            _LOGGER.warning("render_template -> %s", r.status_code)
+    except Exception as exc:
+        _LOGGER.error("render_template error: %s", exc)
+    return None
+
+
 async def set_entity_state(entity_id: str, state: str, attributes: dict = None) -> bool:
     """
     Create or update a virtual sensor state in HA.
