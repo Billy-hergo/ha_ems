@@ -447,20 +447,62 @@ async def _apply_battery(s: EmsSettings, action: str) -> None:
         await _rc_keepalive.started(wanted)
 
 
+FORCE_CHARGE_MAX_MIN = 12 * 60          # "until full" still ends one day
+_switch_lock = asyncio.Lock()           # one writer at a time on the battery switches
+
+
+def force_charge_active(s: EmsSettings) -> bool:
+    try:
+        return datetime.now() < datetime.fromisoformat(s.force_charge_until)
+    except (ValueError, TypeError):
+        return False
+
+
+async def end_force_charge(s: EmsSettings) -> None:
+    """Forget the forced charge and release the charge switch.
+
+    In AUTO/ECO/CHEAP the next decision may turn it on again; in MANUAL and OFF
+    nobody else would turn off what the button turned on.
+    """
+    async with _switch_lock:
+        if not s.force_charge_until:
+            return
+        s.force_charge_until = ""
+        settings_module.save_runtime(s)
+        _rc_keepalive.reset()
+        if s.battery_charge_switch:
+            await ha_client.turn_off(s.battery_charge_switch)
+
+
 async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: list,
-                         decided_mode: str) -> bool:
+                         decided_mode: str, forced: bool = False) -> bool:
     """Send the battery and EV charger switch commands for `decision`.
 
     In MANUAL and OFF the user owns the switches: nothing is sent and False is
     returned. Both the mode the decision was made in and the live mode are
     checked, so a mode change in the middle of a cycle can never let a stale
     decision overwrite what the user just set by hand.
-    """
-    if not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode)):
-        _rc_keepalive.reset()
-        return False
 
-    await _apply_battery(s, decision.battery)
+    `forced`: the decision is a charge the user asked for with the button; the
+    battery is then driven in every mode (the EV chargers still are not in
+    MANUAL / OFF).
+    """
+    async with _switch_lock:
+        if forced != force_charge_active(s):
+            return False                    # started or stopped during this cycle
+        if forced:
+            await _apply_battery(s, "charge")
+
+    if not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode)):
+        if not forced:
+            _rc_keepalive.reset()
+        return forced
+
+    if not forced:
+        async with _switch_lock:
+            if force_charge_active(s):
+                return False
+            await _apply_battery(s, decision.battery)
 
     # Only send a command when the switch must change: re-sending on/off every
     # cycle spams HA and some chargers/cars react badly to it.
@@ -638,8 +680,14 @@ async def run_optimizer():
     )
 
     decision = _optimizer.decide(snap)
+    if s.force_charge_until and (not force_charge_active(s) or bat_soc >= lim["max_soc"]):
+        await end_force_charge(s)
+    forced = force_charge_active(s)
+    if forced:
+        decision.battery = "charge"
+        decision.reason = f"Forced charge until {s.force_charge_until[11:16]} (or battery full)"
     bat = decision.battery
-    await apply_decision(s, decision, ev_snapshots, snap.mode)
+    await apply_decision(s, decision, ev_snapshots, snap.mode, forced)
 
     await ha_client.set_entity_state("sensor.ha_ems_mode", s.mode,
         {"friendly_name": "EMS Mode", "icon": "mdi:tune"})
@@ -715,7 +763,9 @@ def history_entities(s: EmsSettings) -> dict:
 
 @app.get("/api/state")
 async def api_state():
-    return JSONResponse({**_last_state, "entities": history_entities(_settings)})
+    return JSONResponse({**_last_state, "entities": history_entities(_settings),
+                         "force_charge_until": _settings.force_charge_until
+                         if force_charge_active(_settings) else None})
 
 
 @app.get("/chart.js")
@@ -933,8 +983,33 @@ async def api_set_mode(body: ModeUpdate):
         return JSONResponse({"error": f"Invalid mode. Use one of: {valid}"}, status_code=400)
     _settings.mode = body.mode
     settings_module.save_runtime(_settings)
+    await end_force_charge(_settings)       # picking a mode takes over from the button
     await run_optimizer()
     return JSONResponse({"ok": True, "mode": body.mode})
+
+
+class ForceCharge(BaseModel):
+    minutes: int      # 0 = stop
+
+
+@app.post("/api/force_charge")
+async def api_force_charge(body: ForceCharge):
+    s = _settings
+    if not 0 <= body.minutes <= FORCE_CHARGE_MAX_MIN:
+        return JSONResponse({"error": "invalid_duration"}, status_code=400)
+    if body.minutes == 0:
+        await end_force_charge(s)
+    else:
+        if not s.battery_charge_switch:
+            return JSONResponse({"error": "no_switch"}, status_code=400)
+        lim = await refresh_battery_limits()
+        if await ha_client.get_float(s.battery_soc_sensor, default=50.0) >= lim["max_soc"]:
+            return JSONResponse({"error": "battery_full"}, status_code=400)
+        s.force_charge_until = (datetime.now() + timedelta(minutes=body.minutes)
+                                ).isoformat(timespec="seconds")
+        settings_module.save_runtime(s)
+    await run_optimizer()
+    return JSONResponse({"ok": True, "force_charge_until": s.force_charge_until or None})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1321,6 +1396,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="mode-btn" data-mode="manual">Manual</button>
     <button class="mode-btn" data-mode="off">Off</button>
   </div>
+  <div class="mode-bar" style="align-items:center">
+    <button class="mode-btn" id="forceBtn" onclick="toggleForce()">&#9889; <span id="forceLabel" data-i18n="force_charge">Force charge</span></button>
+    <select class="mode-btn" id="forceMin" aria-label="Duration">
+      <option value="30">30 min</option><option value="60" selected>1 h</option>
+      <option value="120">2 h</option><option value="180">3 h</option>
+      <option value="720" data-i18n="force_full">Until full</option>
+    </select>
+    <span id="forceMsg" style="font-size:.8rem;color:var(--muted)"></span>
+  </div>
   <div class="section-title" data-i18n="live_readings">Live readings</div>
   <div class="grid">
     <div class="card" data-hist="solar"><div class="card-label">Solar</div><div class="card-value" id="solar">--</div><div class="card-sub">W production</div></div>
@@ -1582,6 +1666,8 @@ const BASE = window.location.pathname.replace(/[\/]+$/, "");
 // ── i18n: follow Home Assistant's language when possible (en + fr provided, extensible) ──
 const I18N = {
   en: { tab_live:'Live', tab_consumption:'Consumption', tab_analysis:'Analysis',
+        force_charge:'Force charge', force_stop:'Stop charging', force_until:'Charging until', force_or_full:'or battery full',
+        force_full:'Until full', force_no_switch:'Set the battery charge switch in Settings first', force_battery_full:'Battery already full', force_error:'Command failed',
         mode:'Mode', live_readings:'Live readings', decisions:'Decisions', last_reason:'Last decision reason',
         consumption_cost:'Consumption & Cost', consumption_kwh:'Consumption (kWh)', price_paid:'Price paid (€)',
         p_hour:'Hour', p_day:'Day', p_year:'Year',
@@ -1599,6 +1685,8 @@ const I18N = {
         cs_revenue:'Revenue', cs_cost:'Expenses', cs_net:'Total', cs_exported_rev:'exported', cs_imported_cost:'imported', cs_net_sub:'net cost', cs_net_credit:'net credit', now:'Now',
         bars:'bars', error:'Error', real_vs_fc:'Real vs Forecast', real_solar:'Solar (actual)', real_conso:'Consumption (actual)' },
   fr: { tab_live:'Live', tab_consumption:'Consommation', tab_analysis:'Analyse',
+        force_charge:'Forcer la charge', force_stop:'Arrêter la charge', force_until:"Charge jusqu'à", force_or_full:'ou batterie pleine',
+        force_full:"Jusqu'à pleine", force_no_switch:"Configurez d'abord l'interrupteur de charge dans les paramètres", force_battery_full:'Batterie déjà pleine', force_error:'Échec de la commande',
         mode:'Mode', live_readings:'Mesures en direct', decisions:'Décisions', last_reason:'Dernière décision',
         consumption_cost:'Consommation & Coût', consumption_kwh:'Consommation (kWh)', price_paid:'Prix payé (€)',
         p_hour:'Heure', p_day:'Jour', p_year:'Année',
@@ -1678,6 +1766,31 @@ document.addEventListener('click', ev => {
   if (el) openHistory(_histEntities[el.dataset.hist]);
 });
 
+let _forceUntil = null, _forceErr = '';
+function renderForce(until) {
+  _forceUntil = until || null;
+  document.getElementById('forceBtn').classList.toggle('active', !!_forceUntil);
+  document.getElementById('forceLabel').textContent = t(_forceUntil ? 'force_stop' : 'force_charge');
+  document.getElementById('forceMin').style.display = _forceUntil ? 'none' : '';
+  document.getElementById('forceMsg').textContent = _forceUntil
+    ? t('force_until')+' '+_forceUntil.slice(11,16)+' '+t('force_or_full') : _forceErr;
+}
+async function toggleForce() {
+  const btn = document.getElementById('forceBtn');
+  const minutes = _forceUntil ? 0 : +document.getElementById('forceMin').value;
+  btn.disabled = true; _forceErr = '';
+  try {
+    const r = await fetch(BASE+'/api/force_charge', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({minutes:minutes})});
+    if (!r.ok) {
+      const e = (await r.json().catch(()=>({}))).error;
+      _forceErr = t(e === 'no_switch' || e === 'battery_full' ? 'force_'+e : 'force_error');
+    }
+  } catch(e) { _forceErr = t('force_error'); }
+  await refresh();
+  btn.disabled = false;
+  if (_forceErr) document.getElementById('forceMsg').textContent = _forceErr;
+}
+
 async function refresh() {
   try {
     const d = await fetch(BASE+"/api/state").then(r=>r.json());
@@ -1692,9 +1805,10 @@ async function refresh() {
     renderEvCards(d.evs || []);
     document.getElementById("reason").textContent  = d.reason || "--";
     document.getElementById("updated").textContent = "Updated: "+(d.updated_at||"--");
-    document.querySelectorAll(".mode-btn").forEach(b => b.classList.toggle("active", b.dataset.mode===d.mode));
+    document.querySelectorAll(".mode-btn[data-mode]").forEach(b => b.classList.toggle("active", b.dataset.mode===d.mode));
     updateFlow(d);
     markHistory(d.entities || {});
+    renderForce(d.force_charge_until);
   } catch(e) { console.error(e); }
 }
 
@@ -1751,7 +1865,7 @@ function updateFlow(d) {
   setFlow('epl-grid-bat',  'edot-grid-bat',  batCharging && grid > 50,   '#488fc2');
 }
 
-document.querySelectorAll(".mode-btn").forEach(btn => {
+document.querySelectorAll(".mode-btn[data-mode]").forEach(btn => {
   btn.addEventListener("click", async () => {
     await fetch(BASE+"/api/mode", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:btn.dataset.mode})});
     await refresh();
