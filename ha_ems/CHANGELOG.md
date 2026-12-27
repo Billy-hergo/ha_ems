@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.3
+
+### Fixed
+- **Charge forcée coupée à chaque cycle (Solis)** : l'EMS allumait « RC Force
+  Battery Charge » puis éteignait « RC Force Battery Discharge ». Ces deux
+  interrupteurs partagent le même registre de l'onduleur (43135) : éteindre la
+  décharge annulait donc la charge. L'EMS n'éteint plus un interrupteur déjà
+  éteint, et envoie toujours l'allumage en dernier. La décharge forcée et la
+  réserve sont protégées de la même façon.
+
 ## 0.7.2
 
 ### Fixed

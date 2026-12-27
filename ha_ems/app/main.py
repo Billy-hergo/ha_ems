@@ -414,6 +414,29 @@ def _meter_delta(role: str, current):
     return current - last
 
 
+async def _apply_battery(s: EmsSettings, action: str) -> None:
+    """Drive the battery switches: release the unwanted ones, then set the wanted one.
+
+    On some inverters these switches are views of one mode register (Solis
+    43135: 0 = none, 1 = force charge, 2 = force discharge), so turning *any*
+    of them off writes 0 and cancels the active mode. Hence: never switch off
+    what is already off, and always send the "on" last.
+    """
+    switches = {"charge": s.battery_charge_switch,
+                "discharge": s.battery_discharge_switch,
+                "standby": s.battery_standby_switch}
+    wanted = switches.get(action, "")
+    for sw in switches.values():
+        if not sw or sw == wanted:
+            continue
+        data = await ha_client.get_state(sw)
+        # Unknown / unavailable: switch it off to be safe.
+        if data is None or str(data.get("state", "")).lower() != "off":
+            await ha_client.turn_off(sw)
+    if wanted:
+        await ha_client.turn_on(wanted)
+
+
 async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: list,
                          decided_mode: str) -> bool:
     """Send the battery and EV charger switch commands for `decision`.
@@ -426,22 +449,7 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
     if not (ems_controls_switches(decided_mode) and ems_controls_switches(s.mode)):
         return False
 
-    bat = decision.battery
-    if s.battery_charge_switch:
-        if bat == "charge":
-            await ha_client.turn_on(s.battery_charge_switch)
-        elif bat in ("discharge", "standby", "idle"):
-            await ha_client.turn_off(s.battery_charge_switch)
-    if s.battery_discharge_switch:
-        if bat == "discharge":
-            await ha_client.turn_on(s.battery_discharge_switch)
-        elif bat in ("charge", "standby", "idle"):
-            await ha_client.turn_off(s.battery_discharge_switch)
-    if s.battery_standby_switch:
-        if bat == "standby":
-            await ha_client.turn_on(s.battery_standby_switch)
-        else:
-            await ha_client.turn_off(s.battery_standby_switch)
+    await _apply_battery(s, decision.battery)
 
     # Only send a command when the switch must change: re-sending on/off every
     # cycle spams HA and some chargers/cars react badly to it.
