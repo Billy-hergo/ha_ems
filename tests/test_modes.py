@@ -28,7 +28,11 @@ def services(monkeypatch):
         calls.append((service, data.get("entity_id")))
         return True
 
+    async def get_state(eid):
+        return None                       # unknown state unless a test says otherwise
+
     monkeypatch.setattr(main.ha_client, "call_service", call_service)
+    monkeypatch.setattr(main.ha_client, "get_state", get_state)
     return calls
 
 
@@ -152,3 +156,58 @@ def test_control_loop_in_auto_does_send_commands(ha, services):
     ha("auto")
     assert services
     assert all(sw.startswith("switch.") for _, sw in services)
+
+
+# ── Switches sharing one inverter register (Solis 43135) ─────────────────────
+
+@pytest.fixture
+def solis(monkeypatch):
+    """Fake inverter: charge = 1, discharge = 2, any turn_off writes 0."""
+    values = {"switch.bat_charge": 1, "switch.bat_discharge": 2}
+    reg = {"value": 0, "writes": []}
+
+    async def get_state(eid):
+        return {"state": "on" if reg["value"] == values[eid] else "off"}
+
+    async def call_service(domain, service, data):
+        new = values[data["entity_id"]] if service == "turn_on" else 0
+        if new != reg["value"]:
+            reg["value"] = new
+            reg["writes"].append(new)
+        return True
+
+    monkeypatch.setattr(main.ha_client, "get_state", get_state)
+    monkeypatch.setattr(main.ha_client, "call_service", call_service)
+
+    def apply(action):
+        s = EmsSettings(mode="auto", battery_charge_switch="switch.bat_charge",
+                        battery_discharge_switch="switch.bat_discharge")
+        asyncio.run(main.apply_decision(s, EmsDecision(battery=action), [], "auto"))
+        return reg["value"]
+
+    reg["apply"] = apply
+    return reg
+
+
+@pytest.mark.parametrize("action,value", [("charge", 1), ("discharge", 2)])
+def test_forced_mode_survives_repeated_cycles(solis, action, value):
+    for _ in range(3):
+        assert solis["apply"](action) == value
+    assert solis["writes"] == [value]      # written once, never interrupted
+
+
+def test_forced_mode_transitions_on_shared_register(solis):
+    assert solis["apply"]("charge") == 1
+    assert solis["apply"]("discharge") == 2
+    assert solis["apply"]("charge") == 1
+    assert solis["apply"]("idle") == 0
+
+
+def test_history_entities_only_lists_configured_ones():
+    s = EmsSettings(battery_soc_sensor="sensor.soc", solar_power_sensor="",
+                    evs=[{"name": "My Car", "soc_sensor": "sensor.car"}])
+    ents = main.history_entities(s)
+    assert ents["bat_soc"] == "sensor.soc"
+    assert ents["ev0_soc"] == "sensor.car"
+    assert ents["ev0_decision"] == "sensor.ha_ems_ev_my_car_decision"
+    assert "solar" not in ents
