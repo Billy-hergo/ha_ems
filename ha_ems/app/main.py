@@ -528,7 +528,7 @@ async def apply_decision(s: EmsSettings, decision: EmsDecision, ev_snapshots: li
         sw = ev_dec.get("charger_switch", "")
         if not sw or (hands_off and sw != s.force_ev):
             continue
-        want_on = ev_dec["decision"] == "charge"
+        want_on = ev_dec["decision"] == "charge" or ev_dec.get("release", False)
         if sw_state.get(sw) == want_on:
             continue
         if want_on:
@@ -604,8 +604,12 @@ async def run_optimizer():
         # Plugged in? A plug sensor is authoritative; otherwise the car is
         # plugged when it draws power, and assumed plugged when we can't tell
         # (charging an absent car only flips a switch).
+        unplugged = False
         if plug_sensor:
-            connected = await ha_client.get_bool(plug_sensor)
+            plug = await ha_client.get_plug(plug_sensor)
+            connected = plug is True
+            # Unknown state, or power still flowing: don't call it unplugged.
+            unplugged = plug is False and not (ev_pw is not None and ev_pw > EV_PRESENT_W)
         elif ev_pw is not None and ev_pw > EV_PRESENT_W:
             connected = True
         else:
@@ -629,6 +633,7 @@ async def run_optimizer():
             max_charge_w=max_w,
             capacity_kwh=cap,
             connected=connected,
+            unplugged=unplugged,
             power_w=ev_pw,
             min_charge_w=float(ev_cfg.get("min_charge_w", 1400)),
             switch_on=ev_on,
