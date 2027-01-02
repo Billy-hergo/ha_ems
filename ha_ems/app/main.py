@@ -563,6 +563,39 @@ def _force_car(s: EmsSettings, snap: EmsSnapshot, decision: EmsDecision, evs: li
     decision.reason = f"{ev.name} charging on request · {decision.reason}"
 
 
+_ev_goal_last: dict = {}                # entity -> last valid target SOC / departure
+
+
+def parse_target_soc(state: str) -> Optional[float]:
+    try:
+        value = float(state)
+    except ValueError:
+        return None
+    return value if 0 < value <= 100 else None
+
+
+def parse_departure(state: str) -> Optional[str]:
+    """"07:30", "07:30:00" or a date and time -> local "HH:MM"."""
+    try:
+        if len(state) <= 8:
+            return datetime.strptime(":".join(state.split(":")[:2]), "%H:%M").strftime("%H:%M")
+        dt = datetime.fromisoformat(state.replace("Z", "+00:00"))
+        return (dt.astimezone() if dt.tzinfo else dt).strftime("%H:%M")
+    except ValueError:
+        return None
+
+
+async def _ev_goal(entity: str, parse, fixed):
+    """Goal set in the car. While the car is unreachable its last known goal is
+    kept; the fixed setting is only used when the car never gave one."""
+    if not entity:
+        return fixed
+    value = parse(str((await ha_client.get_state(entity) or {}).get("state", "")).strip())
+    if value is not None:
+        _ev_goal_last[entity] = value
+    return _ev_goal_last.get(entity, fixed)
+
+
 async def run_optimizer():
     global _last_state
     s = _settings
@@ -601,6 +634,10 @@ async def run_optimizer():
         ev_pw  = await ha_client.get_float(power_sensor, default=-1.0) if power_sensor else None
         if ev_pw is not None and ev_pw < 0:
             ev_pw = None
+        target = await _ev_goal(ev_cfg.get("target_soc_entity", ""), parse_target_soc,
+                                float(ev_cfg.get("target_soc", 80)))
+        dep    = await _ev_goal(ev_cfg.get("departure_entity", ""), parse_departure,
+                                ev_cfg.get("departure_time", "07:00"))
         # Plugged in? A plug sensor is authoritative; otherwise the car is
         # plugged when it draws power, and assumed plugged when we can't tell
         # (charging an absent car only flips a switch).
@@ -613,11 +650,9 @@ async def run_optimizer():
         elif ev_pw is not None and ev_pw > EV_PRESENT_W:
             connected = True
         else:
-            connected = ev_soc is None or ev_soc < float(ev_cfg.get("target_soc", 80))
-        target = float(ev_cfg.get("target_soc", 80))
+            connected = ev_soc is None or ev_soc < target
         cap    = float(ev_cfg.get("capacity_kwh", 40))
         max_w  = float(ev_cfg.get("max_charge_w", 7400))
-        dep    = ev_cfg.get("departure_time", "07:00")
         planned = None
         if connected and s.mode == "auto":
             slots = plan_ev_charging(_schedule, now_dt, ev_soc, target, cap, max_w, dep)
@@ -757,6 +792,8 @@ async def run_optimizer():
             "decision": ev_dec["decision"],
             "soc": round(ev_snap.soc_pct) if ev_snap.soc_pct is not None else None,
             "connected": ev_snap.connected,
+            "target_soc": round(ev_snap.target_soc),
+            "departure": ev_snap.departure_time,
             "power_w": round(ev_snap.power_w) if ev_snap.power_w is not None else None,
             "reason": ev_dec.get("reason", ""),
         })
@@ -2004,6 +2041,8 @@ function setupCombo(fieldKey, allEntities, currentVal, isSwitch, wantedUnits) {
     pool = pref.length ? pref : numeric;
   } else if (isSwitch === 'binary') {
     pool = allEntities.filter(e => e.entity_id.startsWith('binary_sensor.')||e.entity_id.startsWith('sensor.'));
+  } else if (isSwitch === 'time') {
+    pool = allEntities.filter(e => /^(sensor|time|datetime|input_datetime)[.]/.test(e.entity_id));
   } else if (isSwitch) {
     pool = allEntities.filter(e => e.entity_id.startsWith('switch.')||e.entity_id.startsWith('input_boolean.'));
   } else if (wantedUnits.length) {
@@ -2223,9 +2262,11 @@ function _evEntryHtml(i, ev) {
     +'<div class="field"><label>SOC sensor (%)</label><div class="combo"><input class="combo-input" id="s_ev_soc_'+i+'" placeholder="Search % sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_soc_'+i+'"></ul></div></div>'
     +'<div class="field"><label>Charging power sensor (W) — recommended</label><div class="combo"><input class="combo-input" id="s_ev_power_'+i+'" placeholder="Search W sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_power_'+i+'"></ul></div></div>'
     +'<div class="field"><label>Plugged-in sensor (optional)</label><div class="combo"><input class="combo-input" id="s_ev_plug_'+i+'" placeholder="Search binary sensor..." autocomplete="off"><ul class="combo-list" id="sl_ev_plug_'+i+'"></ul></div></div>'
+    +'<div class="field"><label>Target SOC from the car (%)</label><div class="combo"><input class="combo-input" id="s_ev_target_'+i+'" placeholder="Search the car charge limit..." autocomplete="off"><ul class="combo-list" id="sl_ev_target_'+i+'"></ul></div></div>'
+    +'<div class="field"><label>Departure time from the car</label><div class="combo"><input class="combo-input" id="s_ev_dep_'+i+'" placeholder="Search the car departure time..." autocomplete="off"><ul class="combo-list" id="sl_ev_dep_'+i+'"></ul></div></div>'
     +'<div class="ev-fields-grid">'
-    +'<div class="field"><label>Target SOC (%)</label><input type="number" id="ev_target_soc_'+i+'" value="'+(ev.target_soc!=null?ev.target_soc:80)+'" min="20" max="100"></div>'
-    +'<div class="field"><label>Departure</label><input type="time" id="ev_departure_'+i+'" value="'+(ev.departure_time||'07:00')+'"></div>'
+    +'<div class="field"><label>Target if car gives none (%)</label><input type="number" id="ev_target_soc_'+i+'" value="'+(ev.target_soc!=null?ev.target_soc:80)+'" min="20" max="100"></div>'
+    +'<div class="field"><label>Departure if car gives none</label><input type="time" id="ev_departure_'+i+'" value="'+(ev.departure_time||'07:00')+'"></div>'
     +'<div class="field"><label>Max (W)</label><input type="number" id="ev_max_w_'+i+'" value="'+(ev.max_charge_w!=null?ev.max_charge_w:7400)+'" min="1000" max="22000"></div>'
     +'<div class="field"><label>Capacité (kWh)</label><input type="number" id="ev_capacity_'+i+'" value="'+(ev.capacity_kwh!=null?ev.capacity_kwh:40)+'" min="5" max="200"></div>'
     +'<div class="field"><label>Min (W)</label><input type="number" id="ev_min_w_'+i+'" value="'+(ev.min_charge_w!=null?ev.min_charge_w:1400)+'" min="500" max="11000"></div>'
@@ -2238,6 +2279,8 @@ function _setupEvCombos(i, ev) {
   setupCombo('ev_soc_'+i,     _allEntities, ev.soc_sensor||'',    false, ['%']);
   setupCombo('ev_power_'+i,   _allEntities, ev.power_sensor||'',  false, ['W','kW']);
   setupCombo('ev_plug_'+i,    _allEntities, ev.plug_sensor||'',   'binary', null);
+  setupCombo('ev_target_'+i,  _allEntities, ev.target_soc_entity||'', 'number', ['%']);
+  setupCombo('ev_dep_'+i,     _allEntities, ev.departure_entity||'',  'time', null);
 }
 
 function addEv() {
@@ -2263,6 +2306,8 @@ async function saveEvFleet() {
       soc_sensor:     getComboValue('ev_soc_'+i),
       power_sensor:   getComboValue('ev_power_'+i),
       plug_sensor:    getComboValue('ev_plug_'+i),
+      target_soc_entity: getComboValue('ev_target_'+i),
+      departure_entity:  getComboValue('ev_dep_'+i),
       min_charge_w:   parseInt((document.getElementById('ev_min_w_'+i)||{value:1400}).value),
       target_soc:     parseInt((document.getElementById('ev_target_soc_'+i)||{value:80}).value),
       departure_time: (document.getElementById('ev_departure_'+i)||{value:'07:00'}).value,
@@ -2285,7 +2330,8 @@ function renderEvCards(evs) {
     return '<div class="card" data-hist="ev'+i+'_soc"><div class="card-label">'+ev.name+'</div>'
       +'<div class="card-value">'+(ev.soc!=null ? ev.soc+'%' : '--')+'</div>'
       +'<div class="card-sub">'+(ev.connected ? 'Connected' : 'Disconnected')
-      +(ev.power_w != null && ev.power_w > 0 ? ' · ' + (ev.power_w/1000).toFixed(1) + ' kW' : '')+'</div></div>';
+      +(ev.power_w != null && ev.power_w > 0 ? ' · ' + (ev.power_w/1000).toFixed(1) + ' kW' : '')
+      +' · 🎯 '+ev.target_soc+'% @ '+ev.departure+'</div></div>';
   }).join('');
   decEl.innerHTML = evs.map(function(ev, i) {
     return '<div class="card" data-hist="ev'+i+'_decision"><div class="card-label">'+ev.name+'</div>'

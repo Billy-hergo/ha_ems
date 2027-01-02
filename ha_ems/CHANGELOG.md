@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+- **Objectif de charge et heure de départ lus dans la voiture** : deux nouveaux
+  champs par véhicule. L'EMS suit la limite de charge et l'heure réglées dans la
+  voiture, et garde la dernière valeur connue si elle est injoignable. Les
+  valeurs fixes (80 %, 07:00) ne servent plus que si la voiture n'en donne pas.
+- La carte du véhicule affiche l'objectif et l'heure utilisés.
+
 ## 0.9.1
 
 ### Fixed

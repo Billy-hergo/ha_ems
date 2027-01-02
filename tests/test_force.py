@@ -235,3 +235,47 @@ def test_unplugged_charger_untouched_in_manual_and_off(car, mode):
     car.st.update({"binary_sensor.plug": "off", "sensor.car_w": "0"})
     cycle()
     assert car.calls == []
+
+
+# ── Goal (target SOC, departure) read from the car ───────────────────────────
+
+GOAL = [{**EVS[1], "target_soc_entity": "number.limit", "departure_entity": "sensor.dep"}]
+
+
+def goal():
+    cycle()
+    ev = main._last_state["evs"][0]
+    return ev["target_soc"], ev["departure"]
+
+
+def test_goal_follows_the_car_and_survives_an_outage(car, monkeypatch):
+    monkeypatch.setattr(main, "_ev_goal_last", {})
+    car("auto", evs=GOAL)
+    assert goal() == (80, "07:00")                       # car gave nothing yet
+    car.st.update({"number.limit": "60", "sensor.dep": "08:30:00"})
+    assert goal() == (60, "08:30")
+    car.st.update({"number.limit": "unavailable", "sensor.dep": "unknown"})
+    assert goal() == (60, "08:30")
+    car.st.update({"number.limit": "70", "sensor.car": "65"})
+    assert goal()[0] == 70
+    car.st["sensor.car"] = "70"
+    cycle()
+    assert main._last_state["evs"][0]["reason"] == "target SOC reached"
+
+
+@pytest.mark.parametrize("state,expected", [
+    ("7:05", "07:05"), ("07:05", "07:05"), ("2027-01-02 06:45:00", "06:45"),
+    ("unavailable", None), ("unknown", None), ("", None), ("25:00", None),
+])
+def test_parse_departure(state, expected):
+    assert main.parse_departure(state) == expected
+
+
+def test_parse_departure_converts_to_local_time():
+    utc = "2027-01-02T06:45:00+00:00"
+    assert main.parse_departure(utc) == datetime.fromisoformat(utc).astimezone().strftime("%H:%M")
+
+
+@pytest.mark.parametrize("state", ["unknown", "0", "nan", "120", ""])
+def test_parse_target_rejects_invalid(state):
+    assert main.parse_target_soc(state) is None
