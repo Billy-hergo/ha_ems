@@ -183,9 +183,9 @@ You can configure any number of vehicles. Each vehicle has its own card in the S
 | Charging power sensor | — | **Recommended.** Power drawn by the charger (W/kW). Used to remove the car from the house load (no on/off flapping on solar, clean consumption history) and to detect that the car is plugged in |
 | Plugged-in sensor | — | Optional binary sensor (`on` / `plugged` / `connected`…). Without it, the car counts as plugged when it draws power, or when its SOC is below target. **Needed** to leave the charger enabled while no car is plugged in |
 | Target SOC from the car | — | **Recommended.** The car's own charge limit (`sensor` / `number`, %). Followed live; its last known value is kept while the car is unreachable |
-| Departure time from the car | — | **Recommended.** The car's own departure time (`sensor` / `time` / `input_datetime`; a time, or a date and time). Only the time of day is used: the car is made ready for the next time that hour comes |
-| Target if car gives none | 80% | Used only when the entity above is not set, or never gave a value |
-| Departure if car gives none | 07:00 | Same, for the departure time |
+| Departure time from the car | — | Optional. The car's own departure time (`sensor` / `time` / `input_datetime`; a time, or a date and time). Only the time of day is used: the car is made ready for the next time that hour comes |
+| Fixed target | 80% | Used only when the entity above is not set, or never gave a value |
+| Ready by (time) | 07:00 | Time the car must be ready. Used when no departure entity is set (many cars do not expose one), or when it never gave a value |
 | Max charge power | 7400 W | EV charger power limit |
 | Min charge power | 1400 W | Lowest power the charger runs at (≈ 6 A single-phase); solar charging starts only when the surplus covers it |
 | Capacity | 40 kWh | Battery capacity — used to compute the energy needed and urgency |
