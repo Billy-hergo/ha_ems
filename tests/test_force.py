@@ -201,3 +201,37 @@ def test_charger_the_user_had_on_stays_on(car):
 
 def test_dashboard_page_can_be_served():
     assert asyncio.run(main.dashboard()).status_code == 200     # encodes as UTF-8
+
+
+# ── Unplugged: the charger is not locked ─────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["auto", "eco", "cheap"])
+@pytest.mark.parametrize("soc", ["40", "80"])
+def test_unplugged_charger_is_released_then_controlled_again(car, mode, soc):
+    car(mode, evs=EVS[1:])
+    car.st.update({"binary_sensor.plug": "off", "sensor.car_w": "0", "sensor.car": soc})
+    cycle()
+    assert car.st[CAR2] == "on"
+    cycle()
+    assert car.calls.count(("turn_on", CAR2)) == 1      # not re-sent every cycle
+    car.st["binary_sensor.plug"] = "on"
+    main._optimizer._ev_urgent = lambda ev, now: False
+    main._optimizer._within_ev_window = lambda ev, now: False
+    cycle()
+    assert car.st[CAR2] == "off"                        # plugged: paused right away
+
+
+@pytest.mark.parametrize("plug,power", [("unavailable", "0"), ("awaiting_start", "0"), ("off", "5000")])
+def test_charger_not_released_when_unplugged_is_uncertain(car, plug, power):
+    car("auto", evs=EVS[1:])
+    car.st.update({CAR2: "on", "binary_sensor.plug": plug, "sensor.car_w": power})
+    cycle()
+    assert car.st[CAR2] == "off"
+
+
+@pytest.mark.parametrize("mode", ["manual", "off"])
+def test_unplugged_charger_untouched_in_manual_and_off(car, mode):
+    car(mode, evs=EVS[1:])
+    car.st.update({"binary_sensor.plug": "off", "sensor.car_w": "0"})
+    cycle()
+    assert car.calls == []

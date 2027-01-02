@@ -73,6 +73,7 @@ class EvSnapshot:
     max_charge_w: float = 7400.0
     capacity_kwh: float = 40.0
     connected: bool = False
+    unplugged: bool = False               # the plug sensor positively says so
     power_w: Optional[float] = None       # measured charging power (if a sensor is set)
     min_charge_w: float = 1400.0          # lowest power the charger runs at (≈ 6 A)
     switch_on: bool = False               # current state of the charger switch
@@ -429,7 +430,11 @@ class EmsOptimizer:
         for ev in snap.evs:
             if not isinstance(ev, EvSnapshot):
                 continue
-            charging_now = ev.switch_on
+            if ev.unplugged:
+                decisions.append(self._release(ev))
+                continue
+            # A switch left on while unplugged is not a charge to keep going.
+            charging_now = ev.switch_on and self._ev_last.get(ev.name, True) is not None
             if not ev.connected:
                 dec, why = EV_PAUSE, "not plugged in"
             elif not self._ev_needs_charge(ev):
@@ -470,13 +475,23 @@ class EmsOptimizer:
             self._ev_last[ev.name] = (dec, now, why)
         return dec, why
 
+    def _release(self, ev) -> dict:
+        """Unplugged: nothing to pause, so leave the charger enabled instead of
+        locked. The usual rules apply again, without dwell, once a car is plugged."""
+        self._ev_last[ev.name] = None
+        return {"name": ev.name, "charger_switch": ev.charger_switch,
+                "decision": EV_PAUSE, "release": True,
+                "reason": "not plugged in — charger left enabled"}
+
     def _all_evs_pause(self, snap, why: str = "paused") -> list:
         out = []
         for ev in snap.evs:
             if not isinstance(ev, EvSnapshot):
                 continue
+            if ev.unplugged:
+                out.append(self._release(ev))
             # Never interrupt an urgent charge.
-            if ev.connected and self._ev_needs_charge(ev) and self._ev_urgent(ev, snap.now):
+            elif ev.connected and self._ev_needs_charge(ev) and self._ev_urgent(ev, snap.now):
                 out.append({"name": ev.name, "charger_switch": ev.charger_switch,
                             "decision": EV_CHARGE, "reason": "urgent before departure"})
             else:

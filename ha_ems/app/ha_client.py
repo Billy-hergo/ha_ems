@@ -20,6 +20,8 @@ _LOGGER = logging.getLogger(__name__)
 
 HA_API = "http://supervisor/core/api"
 _ON_STATES = {"on", "true", "yes", "connected", "plugged", "plugged_in", "charging", "home"}
+_UNPLUGGED_STATES = {"off", "false", "no", "disconnected", "unplugged", "not_connected",
+                     "not_plugged", "not_plugged_in", "car_not_connected"}
 
 
 def _headers() -> dict:
@@ -75,6 +77,16 @@ async def get_bool(entity_id: str) -> bool:
     # Switches say "on"; plug/connection sensors of car and charger
     # integrations often say "plugged", "connected", "true"...
     return str(data.get("state", "")).lower() in _ON_STATES
+
+
+async def get_plug(entity_id: str) -> Optional[bool]:
+    """Plugged (True), unplugged (False), or None when the state says neither
+    (unavailable, or a charger status such as "awaiting_start")."""
+    data = await get_state(entity_id)
+    state = str((data or {}).get("state", "")).strip().lower().replace(" ", "_")
+    if state in _ON_STATES:
+        return True
+    return False if state in _UNPLUGGED_STATES else None
 
 
 async def call_service(domain: str, service: str, data: dict) -> bool:

@@ -2,7 +2,7 @@
 
 A Home Assistant add-on that optimizes solar self-consumption, battery cycling, and EV charging using a rule-based engine and real-time EPEX SPOT day-ahead prices. Everything is configured from a built-in ingress dashboard — no YAML required.
 
-![Version](https://img.shields.io/badge/version-0.9.0-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
+![Version](https://img.shields.io/badge/version-0.9.1-blue) ![HA](https://img.shields.io/badge/Home%20Assistant-add--on-41BDF5)
 
 ---
 
@@ -181,7 +181,7 @@ You can configure any number of vehicles. Each vehicle has its own card in the S
 | Charger switch | — | Switch to start/stop charging |
 | SOC sensor | — | EV state of charge (%) — needed to plan the charge; an unavailable value is treated as unknown, never as 0 % |
 | Charging power sensor | — | **Recommended.** Power drawn by the charger (W/kW). Used to remove the car from the house load (no on/off flapping on solar, clean consumption history) and to detect that the car is plugged in |
-| Plugged-in sensor | — | Optional binary sensor (`on` / `plugged` / `connected`…). Without it, the car counts as plugged when it draws power, or when its SOC is below target |
+| Plugged-in sensor | — | Optional binary sensor (`on` / `plugged` / `connected`…). Without it, the car counts as plugged when it draws power, or when its SOC is below target. **Needed** to leave the charger enabled while no car is plugged in |
 | Target SOC | 80% | Charge EV up to this level |
 | Departure time | 07:00 | The car must reach the target SOC by then |
 | Max charge power | 7400 W | EV charger power limit |
@@ -192,7 +192,8 @@ Use the **+ Add vehicle** button to add more EVs, and **✕** to remove one. Cli
 
 How each EV is decided (AUTO mode), in priority order:
 
-1. **Not plugged in / target reached** → pause
+1. **Not plugged in** (reported by the plugged-in sensor) → nothing to pause: the charger switch is left **on**, so the charger is never locked. When a car is plugged in, the rules below apply from the next cycle
+   **Target reached** → pause
 2. **Urgent** — departure is close and the remaining time barely covers the charge → charge
 3. **Planned slot** — the energy needed to reach the target is placed on the **cheapest 15-minute slots before departure**; solar that the battery plan would export counts at the sell price, so sunny hours are used when the car is home. If the prices up to departure are not published yet (before ~13:00 for tomorrow morning), it waits for them
 4. **Solar surplus** (computed without the car's own consumption) ≥ the charger's minimum power → charge; keeps charging while the surplus covers half of it

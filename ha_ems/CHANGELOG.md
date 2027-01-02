@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1
+
+### Fixed
+- **Le chargeur n'est plus bloqué quand aucune voiture n'est branchée** (modes
+  Auto, Eco et Cheap) : l'EMS laisse son interrupteur activé, et le réactive s'il
+  l'avait coupé. Dès qu'une voiture est branchée, les règles habituelles
+  reprennent au cycle suivant. Nécessite le capteur « branché » du véhicule ;
+  s'il est indisponible, le chargeur reste en pause comme avant.
+
 ## 0.9.0
 
 ### Added
